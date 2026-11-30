@@ -268,3 +268,34 @@ def test_jacoco_setup_versions_match_offline_runtime_commands():
     }
     for name, source in sources.items():
         assert set(re.findall(r"toolVersion\s*=\s*['\"]([0-9.]+)['\"]", source)) == expected, name
+
+
+def test_direct_java_downloads_are_pinned_and_verified_before_install():
+    source = (ROOT / "runtimes/student-java/Dockerfile").read_text()
+    downloads = re.findall(r"curl ([^\n]+) -o ([a-z]+\.jar);", source)
+    pins = re.findall(r"'([a-f0-9]{128})  ([a-z]+\.jar)'", source)
+    expected = {"junit.jar", "jacocoagent.jar", "jacococli.jar"}
+    assert len(downloads) == len(pins) == 3
+    assert {name for _, name in downloads} == {name for _, name in pins} == expected
+    for command, _ in downloads:
+        assert "--fail" in command and "--proto '=https'" in command
+        assert "--proto-redir '=https'" in command
+        assert re.search(r"https://repo\.maven\.apache\.org/maven2/[^ ]+\.jar$", command)
+    assert "RUN set -eu;" in source
+    assert "| sha512sum --check --strict;" in source
+    assert source.index("sha512sum --check --strict") < source.index("install -m 444")
+    # Immutable checked-in pins cannot be overridden by build arguments or by a
+    # checksum fetched alongside a possibly changed artifact during the build.
+    assert "ARG " not in source and "ENV " not in source
+    assert not re.search(r"curl[^\n]+\.sha(?:1|256|512)", source)
+
+
+def test_direct_java_jacoco_versions_match_build_runtime():
+    source = (ROOT / "runtimes/student-java/Dockerfile").read_text()
+    versions = re.findall(r"/org\.jacoco\.(?:agent|cli)/([0-9.]+)/", source)
+    pom = ET.parse(ROOT / "runtimes/student-maven/pom.xml")
+    namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+    expected = next(plugin.findtext("m:version", namespaces=namespace)
+                    for plugin in pom.findall(".//m:plugin", namespace)
+                    if plugin.findtext("m:artifactId", namespaces=namespace) == "jacoco-maven-plugin")
+    assert versions == [expected, expected]
