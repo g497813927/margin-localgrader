@@ -74,6 +74,7 @@
 
   function renderSubmissionMode() {
     const project = state.submissionMode === "project";
+    $("submission-name").placeholder = project ? "e.g. Project 2 — final submission" : "e.g. Essay — draft 01";
     $("document-input").hidden = project; $("project-input").hidden = !project;
     $("document-code-mode").hidden = project; $("submission-text").hidden = project;
     $("submission-text").readOnly = project; $("submission-text-label").hidden = project;
