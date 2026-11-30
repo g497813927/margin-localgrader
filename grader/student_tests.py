@@ -146,7 +146,7 @@ def run_selected_tests():
 if COVERAGE:
     tracer = trace.Trace(count=True, trace=False)
     result = tracer.runfunc(run_selected_tests)
-    counts = tracer.results().counts
+    counts = {(path.replace(os.sep, "/"), line) for path, line in tracer.results().counts}
     tested = {path for path, line in counts if path.startswith("/work/project/") and path not in PATHS}
     print("Local Python coverage: executed source lines (not branch coverage)")
     for path in sorted(tested):
