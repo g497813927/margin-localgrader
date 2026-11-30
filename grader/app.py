@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from .defaults import DEFAULT_GRADING_GUIDANCE, DEFAULT_RUBRIC
 from .extract import extract_document
 from . import providers
-from .schemas import LintRequest, AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
+from .schemas import StudentTestsRequest, CoverageReportRequest, LintRequest, AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
 from . import autograde
 from . import code_projects
 from . import explanations
@@ -159,6 +159,32 @@ def autograde_run(request: AutogradeRequest):
         raise HTTPException(503, "Local tests could not complete. No grading scores were changed.") from None
     finally:
         AUTOGRADE_LOCK.release()
+
+
+@app.post("/api/autograde/student-tests")
+def student_test_run(request: StudentTestsRequest):
+    from .student_tests import run_student_tests
+    if not AUTOGRADE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "Local code checks or tests are already running.")
+    try:
+        return run_student_tests(**request.model_dump())
+    except (autograde.AutogradeError, code_projects.ProjectError) as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        raise HTTPException(503, "Student tests could not complete. Scores are unchanged.") from None
+    finally:
+        AUTOGRADE_LOCK.release()
+
+
+@app.post("/api/autograde/coverage")
+def student_coverage_report(request: CoverageReportRequest):
+    from .coverage_reports import parse_project_coverage
+    try:
+        return parse_project_coverage([item.model_dump() for item in request.project_files])
+    except code_projects.ProjectError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        raise HTTPException(422, "Could not read the submitted coverage reports.") from None
 
 
 @app.post("/api/autograde/lint")

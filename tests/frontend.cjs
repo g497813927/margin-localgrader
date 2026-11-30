@@ -26,7 +26,7 @@ function setup() {
     fetch: (url, options) => new Promise(resolve => { pending = { url, options, resolve }; requests.push(pending); }),
     FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, crypto: webcrypto
   });
-  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints, runLint, renderCodePreview };\n})();');
+  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints, runLint, renderCodePreview, runStudentEvidence, renderStudentTests };\n})();');
   vm.runInContext(code, context);
   const test = context.__test;
   test.state.rubric = { title: 'Synthetic rubric', instructions: '', criteria: [{ id: 'c', name: 'Reasoning', description: 'Explain the reasoning clearly.', levels: [{ id:'yes', label:'Demonstrated', description:'', points:9 }, {id:'no',label:'Not demonstrated',description:'',points:0}] }] };
@@ -40,6 +40,28 @@ function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  {
+    const {test,get,pending,requests,result}=setup(); test.selectSubmissionMode('project');
+    test.state.project.files=[{path:'src/main.py',text:'def add(a,b): return a+b'},{path:'tests/test_main.py',text:'import unittest'}];
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',extensions:['.py'],installed:true,lint_installed:true,student_tests_installed:true,student_coverage_supported:true}];
+    get('autograde-runtime').value='python';get('autograde-timeout').value='15';get('submission-code').checked=true;get('submission-text').value='project';get('autograde-tests').value='assert True';
+    test.renderStudentTests();test.state.result=result;test.state.overrides={c:7};
+    const before=JSON.stringify([test.state.result,test.state.overrides]);
+    assert.deepEqual([...test.state.student.selected],['tests/test_main.py']);
+    get('student-coverage-collect').checked=true;
+    const running=test.runStudentEvidence();const payload=JSON.parse(pending().options.body);
+    assert.equal(pending().url,'/api/autograde/student-tests');assert.deepEqual(payload.test_paths,['tests/test_main.py']);assert.equal(payload.collect_coverage,true);assert.equal(payload.project_files.length,2);
+    await test.runLint();await test.runAutograde();assert.equal(requests.length,1,'Student tests exclude concurrent local checks');
+    respond(pending(),{status:'passed',exit_code:0,stdout:'<script>not html</script>',stderr:'',advisory_only:true});await running;
+    assert.match(get('student-tests-output').textContent,/<script>not html<\/script>/);assert.equal(get('student-tests-output').children.length,0);
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before,'Student tests preserve grading');
+    const coverage=test.runStudentEvidence(true);assert.equal(pending().url,'/api/autograde/coverage');
+    respond(pending(),{advisory_only:true,reports:[{path:'coverage.xml',format:'Cobertura',line_covered:1,line_total:2,line_percent:50,branch_covered:null,branch_total:null,branch_percent:null}],warnings:[]});await coverage;
+    assert.match(get('student-coverage-output').textContent,/student-supplied, unverified/);assert.match(get('student-coverage-output').textContent,/1\/2 \(50%\)/);assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before);
+    const stale=test.runStudentEvidence();const request=pending();test.clearSubmission();
+    assert.equal(request.options.signal.aborted,true);respond(request,{status:'passed',stdout:'stale',stderr:'',advisory_only:true});await stale;
+    assert.equal(get('student-tests-output').textContent,'');assert.equal(test.state.student.selected.size,0);
+  }
   {
     const {test,get}=setup();
     test.state.appleFmSupported=false;

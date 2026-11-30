@@ -123,6 +123,18 @@ class AutogradeRequest(StrictModel):
     project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
 
 
+class StudentTestsRequest(StrictModel):
+    runtime_id: Literal["python", "node", "java", "c", "cpp"]
+    project_files: list[ProjectFile] = Field(min_length=1, max_length=200)
+    test_paths: list[str] = Field(min_length=1, max_length=100)
+    timeout_seconds: int = Field(default=15, ge=1, le=30, strict=True)
+    collect_coverage: bool = Field(default=False, strict=True)
+
+
+class CoverageReportRequest(StrictModel):
+    project_files: list[ProjectFile] = Field(min_length=1, max_length=200)
+
+
 class GradeRequest(StrictModel):
     rubric: Rubric
     settings: Settings

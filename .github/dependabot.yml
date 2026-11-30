@@ -28,6 +28,7 @@ updates:
     directories:
       - /runtimes/lint-python
       - /runtimes/lint-node
+      - /runtimes/student-java
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

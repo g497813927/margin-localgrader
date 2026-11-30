@@ -9,6 +9,7 @@
   state.vision = { file: null, prepared: null, analysis: null, detected: [], nativeImported: false, busy: false, epoch: 0, controller: null, added: false };
   state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
   state.lint = { busy: false, epoch: 0, controller: null, result: null };
+  state.student = { busy: false, epoch: 0, controller: null, selected: new Set(), result: null };
   state.submissionMode = "document";
   state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
@@ -74,6 +75,7 @@
 
   function renderSubmissionMode() {
     const project = state.submissionMode === "project";
+    $("student-tests-panel").hidden = !project;
     $("submission-name").placeholder = project ? "e.g. Project 2 — final submission" : "e.g. Essay — draft 01";
     $("document-input").hidden = project; $("project-input").hidden = !project;
     $("document-code-mode").hidden = project; $("submission-text").hidden = project;
@@ -91,6 +93,7 @@
     state.project.epoch += 1; state.project.controller?.abort();
     state.project.controller = null; state.project.loading = false;
     state.project.files = []; state.project.filename = ""; state.project.excludedJava.clear();
+    state.student.selected.clear(); state.student.selectionKey = ""; clearStudentTests(); renderStudentTests();
     $("java-compile-sources").hidden = true; $("java-compile-list").replaceChildren();
     $("project-file").value = ""; $("project-browser").hidden = true;
     for (const id of ["project-tree", "project-summary", "project-preview-name", "project-preview-text", "project-preview-language"]) $(id).textContent = "";
@@ -109,7 +112,7 @@
     const files = state.project.files.filter((file) => !runtime?.extensions || runtime.extensions.some((ext) => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
     $("autograde-entrypoint").replaceChildren(...files.map((file) => { const option = node("option", "", file.path); option.value = file.path; return option; }));
     $("autograde-entrypoint").value = files.some((file) => file.path === selected) ? selected : files[0]?.path || "";
-    renderJavaCompileSources(); renderAutogradeControls();
+    renderJavaCompileSources(); renderStudentTests(); renderAutogradeControls();
   }
 
   const renderProjectSource = (files) => JSON.stringify(files.map((file) => ({ path: file.path, text: file.text })));
@@ -295,6 +298,7 @@
   }
 
   function clearAutograde(clearDiagnostics = true) {
+    clearStudentTests();
     if (clearDiagnostics) clearLint();
     const review = state.autograde;
     review.epoch += 1;
@@ -324,20 +328,80 @@
 
   function renderAutogradeControls() {
     const review = state.autograde, runtime = selectedAutogradeRuntime();
-    $("autograde-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || !$("submission-code").checked || !review.available || !runtime?.installed || !$("submission-text").value.trim() || !$("autograde-tests").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
+    $("autograde-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || state.student.busy || !$("submission-code").checked || !review.available || !runtime?.installed || !$("submission-text").value.trim() || !$("autograde-tests").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
     $("autograde-run").textContent = review.busy ? "Running local tests…" : "Run local tests";
     const lintReady = runtime?.lint_installed === true;
-    $("lint-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || !$("submission-code").checked || !review.available || !lintReady || !$("submission-text").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
+    $("lint-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || state.student.busy || !$("submission-code").checked || !review.available || !lintReady || !$("submission-text").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
     $("lint-run").textContent = state.lint.busy ? "Running local code checks…" : "Run local code checks";
     $("lint-setup").textContent = runtime ? (lintReady ? `${runtime.lint_label || "Code checks"} is installed. Runs only when requested; no scores change.` : `${runtime.lint_label || "Code checks"} is not installed. Follow Set up runtimes, then refresh. Downloads require your permission.`) : "Choose a runtime to see available local code checks.";
-    $("autograde-runtime").disabled = review.loading || review.busy || state.lint.busy;
-    $("autograde-refresh").disabled = review.loading || review.busy || state.lint.busy;
-    $("autograde-template").disabled = !runtime || review.busy || state.lint.busy;
+    $("autograde-runtime").disabled = review.loading || review.busy || state.lint.busy || state.student.busy;
+    $("autograde-refresh").disabled = review.loading || review.busy || state.lint.busy || state.student.busy;
+    $("autograde-template").disabled = !runtime || review.busy || state.lint.busy || state.student.busy;
+    const blocked = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || state.student.busy;
+    $("student-tests-run").disabled = blocked || state.submissionMode !== "project" || !review.available || runtime?.student_tests_installed !== true || !state.student.selected.size;
+    $("student-coverage-read").disabled = blocked || state.submissionMode !== "project" || !state.project.files.length;
+    $("student-coverage-collect").disabled = blocked || runtime?.student_coverage_supported !== true;
+    if (runtime?.student_coverage_supported !== true) $("student-coverage-collect").checked = false;
+  }
+
+  function clearStudentTests() {
+    state.student.epoch += 1; state.student.controller?.abort();
+    state.student.controller = null; state.student.busy = false; state.student.result = null;
+    $("student-tests-output").textContent = ""; $("student-coverage-output").textContent = "";
+    status("student-tests-status", "");
+  }
+
+  function renderStudentTests() {
+    const runtime = selectedAutogradeRuntime(), list = $("student-test-files"); list.replaceChildren();
+    const files = state.project.files.filter(file => ["c","cpp"].includes(runtime?.id) ? file.path.endsWith(".sh") : runtime?.extensions?.some(ext => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
+    const selectionKey = (runtime?.id || "") + ":" + JSON.stringify(files.map(file => file.path));
+    if (state.student.selectionKey !== selectionKey) {
+      state.student.selectionKey = selectionKey;
+      state.student.selected = new Set(files.filter(file => /(?:^|\/)(?:test[^/]*|[^/]*[._]test[^/]*|[^/]*Tests?\.java)$/i.test(file.path)).map(file => file.path));
+    }
+    const paths = new Set(files.map(file => file.path));
+    for (const path of state.student.selected) if (!paths.has(path)) state.student.selected.delete(path);
+    for (const file of files) {
+      const label = node("label", "vision-review-check"), input = node("input"); input.type = "checkbox"; input.value = file.path;
+      input.checked = state.student.selected.has(file.path);
+      input.addEventListener("change", () => { if (input.checked) state.student.selected.add(file.path); else state.student.selected.delete(file.path); clearStudentTests(); renderAutogradeControls(); });
+      label.append(input, node("span", "", file.path)); list.append(label);
+    }
+    $("student-tests-help").textContent = runtime?.student_tests_installed === true ? "Select the student test files to run. C/C++ use shell test harnesses that compile and run the project. Tests run only when requested." : "Student test runtime unavailable. Follow Set up runtimes, then refresh. No downloads start automatically.";
+  }
+
+  async function runStudentEvidence(coverageOnly = false) {
+    const review = state.student, runtime = selectedAutogradeRuntime();
+    if (review.busy || state.autograde.busy || state.lint.busy || state.busy || state.vision.busy || state.project.loading) return;
+    if (state.submissionMode !== "project" || !state.project.files.length) return;
+    const timeout = Number($("autograde-timeout").value);
+    if (!coverageOnly && (!state.autograde.available || runtime?.student_tests_installed !== true || !review.selected.size || !Number.isInteger(timeout) || timeout < 1 || timeout > 30)) {
+      status("student-tests-status", "Choose an installed runtime, select student tests, and set a 1–30 second time limit.", true); return;
+    }
+    clearStudentTests(); const epoch = review.epoch, pageEpoch = state.pageEpoch;
+    review.busy = true; review.controller = new AbortController(); renderAutogradeControls();
+    status("student-tests-status", coverageOnly ? "Reading submitted coverage reports locally…" : "Running selected student tests locally…");
+    try {
+      const payload = { project_files: state.project.files.map(file => ({path:file.path,text:file.text})) };
+      if (!coverageOnly) Object.assign(payload, {runtime_id:runtime.id,test_paths:[...review.selected],timeout_seconds:timeout,collect_coverage:!!$("student-coverage-collect").checked});
+      const result = await api(coverageOnly ? "/api/autograde/coverage" : "/api/autograde/student-tests", {...jsonRequest(payload),signal:review.controller.signal}, (Number.isFinite(timeout) ? timeout + 90 : 105) * 1000);
+      if (epoch !== review.epoch || pageEpoch !== state.pageEpoch) return;
+      if (coverageOnly) {
+        if (!Array.isArray(result.reports) || !Array.isArray(result.warnings) || result.advisory_only !== true) throw new Error("Invalid local coverage response.");
+        $("student-coverage-output").textContent = result.reports.map(report => `${report.path} · ${report.format} · student-supplied, unverified\nLines: ${report.line_total == null ? "unavailable" : `${report.line_covered}/${report.line_total} (${report.line_percent == null ? "n/a" : fmt(report.line_percent) + "%"})`}\nBranches: ${report.branch_total == null ? "unavailable" : `${report.branch_covered}/${report.branch_total} (${report.branch_percent == null ? "n/a" : fmt(report.branch_percent) + "%"})`}`).concat(result.warnings).join("\n\n") || "No supported coverage reports found in this archive.";
+      } else {
+        if (!["passed","failed","timeout","error"].includes(result.status) || result.advisory_only !== true || typeof result.stdout !== "string" || typeof result.stderr !== "string") throw new Error("Invalid local student-test response.");
+        review.result = result;
+        $("student-tests-output").textContent = [result.status, result.message, result.coverage_note, result.stdout, result.stderr].filter(Boolean).join("\n\n");
+      }
+      status("student-tests-status", "Evidence ready. Student tests and coverage do not prove correctness. Model and instructor scores are unchanged.");
+    } catch (error) { if (epoch === review.epoch && pageEpoch === state.pageEpoch) status("student-tests-status",error.message,true); }
+    finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) {review.busy=false;review.controller=null;renderAutogradeControls();} }
   }
 
   async function refreshAutogradeRuntimes() {
     const review = state.autograde;
-    if (review.loading || review.busy || state.lint.busy) return;
+    if (review.loading || review.busy || state.lint.busy || state.student.busy) return;
     const pageEpoch = state.pageEpoch, selected = $("autograde-runtime").value;
     review.loading = true; renderAutogradeControls();
     status("autograde-runtime-status", "Checking the local Docker runtime and installed images…");
@@ -360,7 +424,7 @@
 
   async function runAutograde() {
     const review = state.autograde, runtime = selectedAutogradeRuntime();
-    if (review.busy || state.lint.busy || state.busy || state.vision.busy || state.project.loading) return;
+    if (review.busy || state.lint.busy || state.student.busy || state.busy || state.vision.busy || state.project.loading) return;
     const projectMode = state.submissionMode === "project";
     const filename = projectMode ? $("autograde-entrypoint").value : $("autograde-filename").value.trim(), timeout = Number($("autograde-timeout").value);
     const source = projectMode ? state.project.files.find((file) => file.path === filename)?.text || "" : $("submission-text").value, tests = $("autograde-tests").value;
@@ -393,7 +457,7 @@
 
   async function runLint() {
     const review = state.lint, runtime = selectedAutogradeRuntime();
-    if (review.busy || state.autograde.busy || state.busy || state.vision.busy || state.project.loading) return;
+    if (review.busy || state.autograde.busy || state.student.busy || state.busy || state.vision.busy || state.project.loading) return;
     const projectMode = state.submissionMode === "project";
     const filename = projectMode ? $("autograde-entrypoint").value : $("autograde-filename").value.trim(), timeout = Number($("autograde-timeout").value);
     const source = projectMode ? state.project.files.find((file) => file.path === filename)?.text || "" : $("submission-text").value;
@@ -1468,6 +1532,9 @@
     for (const id of ["autograde-filename", "autograde-tests", "autograde-timeout"]) $(id).addEventListener("input", clearAutograde);
     $("autograde-run").addEventListener("click", runAutograde);
     $("lint-run").addEventListener("click", runLint);
+    $("student-tests-run").addEventListener("click", () => runStudentEvidence());
+    $("student-coverage-read").addEventListener("click", () => runStudentEvidence(true));
+    $("student-coverage-collect").addEventListener("change", () => { clearStudentTests(); renderAutogradeControls(); });
     $("vision-file").addEventListener("change", () => {
       const files = $("vision-file").files;
       const file = files[0];
