@@ -16,6 +16,7 @@ Open **http://127.0.0.1:8765/**. On macOS you can also double-click **Start Marg
 - Optional explanations use an existing Apple `fm serve` instance when its license is accepted and on-device model is available, or local Ollama. You can choose either provider explicitly; all model and instructor scores remain unchanged.
 - Upload a submission once: PDF/Word text extraction also detects visual content and opens a preview. Automatic detection is enabled by default and can be disabled in Model workspace for text-only document imports.
 - Optional local vision preserves native PDF text, reads embedded PDF/Word images separately, and uses overlapping crops for detailed diagrams. PNG/JPEG/WebP and vector PDF pages are also supported. Analysis starts only when requested; review and correct its transcription/descriptions before adding them to the submission. Recognition never assigns scores. Convert Word vector drawings and charts to PDF first.
+- Import ZIP/TAR code projects with a local, syntax-highlighted source viewer. Run instructor tests and separate Ruff, ESLint, or compiler diagnostics in offline Docker containers; setup downloads require explicit permission.
 - Model workspace saves contain model, explanation, and vision settings only. Submissions, rubrics, grades, and notes are not saved automatically. Exports are explicit local files.
 - No cloud inference, Canvas API, analytics, or grading logs. Dependency and model downloads happen during setup, separately from grading.
 

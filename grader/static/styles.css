@@ -85,3 +85,6 @@
 .project-file-button[aria-pressed=true]{background:var(--green-light);color:var(--green)}
 .project-preview{min-width:0}.project-preview pre{margin:0;max-height:330px;min-height:100px;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:4px;font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;tab-size:4;background:var(--surface)}
 @media(max-width:550px){.project-browser-grid{grid-template-columns:minmax(0,1fr)}.project-tree{max-height:160px}}
+
+.lint-section{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:14px 0;margin:16px 0}.lint-section>h3{font-size:13px;margin:0 0 8px}
+.code-line::before{content:attr(data-line);display:inline-block;min-width:3ch;padding-right:1.2em;color:#64706a;text-align:right;user-select:none;font-weight:400}.code-keyword{color:#74439b;font-weight:600}.code-string{color:#256538}.code-comment{color:#68746c;font-style:italic}.code-number{color:#9b4a16}

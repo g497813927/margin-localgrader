@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from .defaults import DEFAULT_GRADING_GUIDANCE, DEFAULT_RUBRIC
 from .extract import extract_document
 from . import providers
-from .schemas import AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
+from .schemas import LintRequest, AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
 from . import autograde
 from . import code_projects
 from . import explanations
@@ -157,6 +157,20 @@ def autograde_run(request: AutogradeRequest):
     except Exception:
         # Native process errors can contain source, tests, or environment data.
         raise HTTPException(503, "Local tests could not complete. No grading scores were changed.") from None
+    finally:
+        AUTOGRADE_LOCK.release()
+
+
+@app.post("/api/autograde/lint")
+def autograde_lint(request: LintRequest):
+    if not AUTOGRADE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "Local code checks or tests are already running. Wait for them to finish.")
+    try:
+        return autograde.run_lint(**request.model_dump())
+    except autograde.AutogradeError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        raise HTTPException(503, "Local code checks could not complete. No grading scores were changed.") from None
     finally:
         AUTOGRADE_LOCK.release()
 

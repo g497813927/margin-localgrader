@@ -106,6 +106,14 @@ def _matching_project_source(request):
     return request
 
 
+class LintRequest(StrictModel):
+    runtime_id: str = Field(min_length=1, max_length=40)
+    source_filename: str = Field(min_length=1, max_length=240)
+    source_code: SubmissionText
+    timeout_seconds: int = Field(default=15, ge=1, le=30, strict=True)
+    project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
+
+
 class AutogradeRequest(StrictModel):
     runtime_id: str = Field(min_length=1, max_length=40)
     source_filename: str = Field(min_length=1, max_length=240)

@@ -25,7 +25,7 @@ function setup() {
     fetch: (url, options) => new Promise(resolve => { pending = { url, options, resolve }; requests.push(pending); }),
     FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, crypto: webcrypto
   });
-  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints };\n})();');
+  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints, runLint, renderCodePreview };\n})();');
   vm.runInContext(code, context);
   const test = context.__test;
   test.state.rubric = { title: 'Synthetic rubric', instructions: '', criteria: [{ id: 'c', name: 'Reasoning', description: 'Explain the reasoning clearly.', levels: [{ id:'yes', label:'Demonstrated', description:'', points:9 }, {id:'no',label:'Not demonstrated',description:'',points:0}] }] };
@@ -912,6 +912,42 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     respond(pending(),{available:true,message:'Late ready',runtimes:[]});await checking;
     assert.equal(test.state.autograde.available,false,'A late catalog must not repopulate a closed page');
   }
+  // javac requires a lowercase .java extension; reject incompatible names before any test request.
+  for (const extension of ['JAVA','Java','java']) {
+    const {test,get,pending,requests,result}=setup();
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',label:'Java',installed:true,extensions:['.java']}];
+    get('autograde-runtime').value='java';get('autograde-filename').value='Submission.'+extension;get('autograde-timeout').value='15';get('autograde-tests').value='class Tests {}';get('submission-text').value='class Submission {}';get('submission-code').checked=true;
+    test.state.result=result;test.state.overrides={c:{points:7,note:'Keep this score'}};
+    const before=JSON.stringify({result:test.state.result,overrides:test.state.overrides,source:get('submission-text').value});
+    const running=test.runAutograde();
+    if (extension!=='java') {
+      await running;assert.equal(requests.length,0);assert.match(get('autograde-status').textContent,/lowercase \.java extension/);
+    } else {
+      assert.equal(pending().url,'/api/autograde/run');assert.equal(JSON.parse(pending().options.body).source_filename,'Submission.java');
+      respond(pending(),{status:'passed',exit_code:0,stdout:'passed',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    }
+    assert.equal(JSON.stringify({result:test.state.result,overrides:test.state.overrides,source:get('submission-text').value}),before);
+  }
+  for (const extension of ['JAVA','Java','java']) {
+    const {test,get,pending,requests,result}=setup();test.selectSubmissionMode('project');
+    const files=[{path:'src/Submission.java',text:'class Submission {}'},{path:'src/Helper.'+extension,text:'class Helper {}'}];
+    test.state.project.files=files;get('submission-text').value='Unmodified canonical source';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',label:'Java',installed:true,extensions:['.java']}];
+    get('autograde-runtime').value='java';get('autograde-entrypoint').value=files[1].path;get('autograde-timeout').value='15';get('autograde-tests').value='class Tests {}';
+    test.renderProjectEntrypoints();
+    assert.deepEqual(get('autograde-entrypoint').children.map(o=>o.value),extension==='java'?files.map(f=>f.path):['src/Submission.java']);
+    if (extension!=='java') assert.equal(get('autograde-entrypoint').value,'src/Submission.java','An incompatible prior selection is removed');
+    test.state.result=result;test.state.overrides={c:{points:7,note:'Keep this score'}};
+    const before=JSON.stringify({result:test.state.result,overrides:test.state.overrides,files:test.state.project.files,source:get('submission-text').value});
+    const running=test.runAutograde();
+    if (extension!=='java') {
+      await running;assert.equal(requests.length,0,'An incompatible helper is rejected even with a valid entrypoint');assert.match(get('autograde-status').textContent,/lowercase \.java extension/);
+    } else {
+      assert.equal(pending().url,'/api/autograde/run');assert.deepEqual(JSON.parse(pending().options.body).project_files,files);
+      respond(pending(),{status:'passed',exit_code:0,stdout:'passed',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    }
+    assert.equal(JSON.stringify({result:test.state.result,overrides:test.state.overrides,files:test.state.project.files,source:get('submission-text').value}),before);
+  }
   // Document review and Code project have distinct import and execution paths.
   {
     const {test,get,pending,requests,result}=setup();test.bindEvents();
@@ -925,7 +961,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     respond(pending(),{files,source_text:canonical,warnings:['<img> is plain text'],file_count:3});await uploading;
     assert.equal(requests.length,1,'Archive import does not start Docker, models, or install dependencies');
     assert.deepEqual(JSON.parse(JSON.stringify(test.state.project.files)),files);assert.equal(get('submission-text').value,canonical);assert.equal(get('submission-text').readOnly,true);assert.equal(get('project-browser').hidden,false);
-    assert.equal(get('project-preview-text').textContent,files[0].text);get('project-tree').children[2].click();assert.equal(get('project-preview-text').textContent,files[2].text);assert.equal(get('project-preview-text').children.length,0);
+    assert.equal(get('project-preview-text').textContent,files[0].text);get('project-tree').children[2].click();assert.equal(get('project-preview-text').textContent,files[2].text);assert.equal(get('project-preview-text').querySelectorAll('script').length,0);
     assert.match(get('project-warnings').textContent,/<img>/);assert.equal(get('autograde-filename').hidden,true);
     const checking=test.refreshAutogradeRuntimes();
     const runtime={id:'python',label:'Python',image:'python:3.12-slim',source_filename:'submission.py',extensions:['.py'],test_template:'single template',project_test_template:'project template',installed:true};
@@ -965,6 +1001,78 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const uploading=test.extractProject({name:'bad.zip',size:2});respond(pending(),{files:[{path:'app.py',text:'x'}],warnings:[]});await uploading;
     assert.equal(test.state.project.files.length,0);assert.match(get('project-status').textContent,/invalid code project/);
     await test.grade();assert.equal(requests.length,1,'An empty project cannot be sent to grading');
+  }
+  // Local lint is explicit, independent of instructor tests, and advisory only.
+  {
+    const {test,get,requests,pending,result}=setup(); test.bindEvents();
+    test.state.autograde.available=true;
+    test.state.autograde.runtimes=[{id:'python',label:'Python',installed:true,lint_installed:true,lint_label:'Ruff'}];
+    get('autograde-runtime').value='python';get('autograde-filename').value='source.py';get('autograde-timeout').value='15';
+    get('submission-text').value='import os\n';get('submission-code').checked=true;get('autograde-tests').value='';
+    test.state.result=result;test.state.overrides={c:{points:7,note:'Keep'}};
+    test.state.autograde.result={status:'passed'};get('autograde-result').hidden=false;
+    const before=JSON.stringify({result:test.state.result,overrides:test.state.overrides,revision:test.state.revision});
+    test.renderAutogradeControls();assert.equal(get('lint-run').disabled,false);assert.equal(get('autograde-run').disabled,true);
+    const running=get('lint-run').click();assert.equal(pending().url,'/api/autograde/lint');
+    const payload=JSON.parse(pending().options.body);assert.equal(payload.source_code,'import os\n');assert.ok(!('test_code' in payload));
+    assert.equal(get('autograde-run').disabled,true);assert.equal(get('lint-run').disabled,true);
+    await test.runLint();await test.runAutograde();assert.equal(requests.length,1,'No concurrent tests or duplicate lint');
+    respond(pending(),{status:'failed',exit_code:1,stdout:'source.py:1:8: F401 unused import\n<img onerror=alert(1)>',stderr:'',timed_out:false,truncated:false,advisory_only:true,diagnostic_label:'Ruff'});await running;
+    assert.equal(get('lint-result-title').textContent,'Code issues reported');assert.equal(get('lint-stdout').children.length,0);
+    assert.match(get('lint-stdout').textContent,/F401/);assert.match(get('lint-result-detail').textContent,/scores are unchanged/);
+    assert.equal(test.state.autograde.result.status,'passed');assert.equal(get('autograde-result').hidden,false,'Lint does not erase test evidence');
+    assert.equal(JSON.stringify({result:test.state.result,overrides:test.state.overrides,revision:test.state.revision}),before);
+    get('autograde-tests').value='assert True';const tests=test.runAutograde();
+    respond(pending(),{status:'passed',exit_code:0,stdout:'ok',stderr:'',timed_out:false,truncated:false,advisory_only:true});await tests;
+    assert.equal(get('lint-result').hidden,false,'Running instructor tests does not erase lint evidence');
+    assert.ok(!('lint' in test.exportResult()),'Diagnostics do not silently alter grade exports');
+  }
+  for(const action of ['source','next','pagehide','mode']) {
+    const {test,get,pending,windowEvents}=setup();test.bindEvents();
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'node',label:'Node',installed:true,lint_installed:true,lint_label:'ESLint'}];
+    get('autograde-runtime').value='node';get('autograde-filename').value='source.js';get('autograde-timeout').value='15';get('submission-text').value='const unused = 1;';get('submission-code').checked=true;
+    const running=test.runLint(),request=pending();
+    if(action==='source')get('submission-text').listeners.get('input')();
+    if(action==='next')test.clearSubmission();
+    if(action==='pagehide')windowEvents.get('pagehide')();
+    if(action==='mode')test.selectSubmissionMode('project');
+    assert.equal(request.options.signal.aborted,true,action+' cancels pending lint');
+    respond(request,{status:'passed',exit_code:0,stdout:'Old source data',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(test.state.lint.result,null);assert.equal(get('lint-result').hidden,true);assert.equal(get('lint-stdout').textContent,'');
+  }
+  {
+    const {test,get,requests,pending}=setup();test.bindEvents();
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',installed:true,lint_installed:false,lint_label:'Ruff'}];
+    get('autograde-runtime').value='python';get('submission-text').value='x=1';get('submission-code').checked=true;
+    test.renderAutogradeControls();assert.equal(get('lint-run').disabled,true);assert.match(get('lint-setup').textContent,/permission/);
+    await test.runLint();assert.equal(requests.length,0,'Missing linters never download or send source');
+    test.state.autograde.runtimes[0].lint_installed=true;test.selectSubmissionMode('project');
+    const files=[{path:'src/a.py',text:'x=1'},{path:'src/b.py',text:'y=2'}];test.state.project.files=files;
+    get('submission-text').value='canonical';get('autograde-entrypoint').value='src/a.py';get('autograde-timeout').value='15';
+    const running=test.runLint();assert.deepEqual(JSON.parse(pending().options.body).project_files,files);
+    respond(pending(),{status:'passed',exit_code:0,stdout:'',stderr:'',timed_out:false,truncated:false,advisory_only:false});await running;
+    assert.equal(test.state.lint.result,null);assert.match(get('lint-status').textContent,/invalid code-check/);
+  }
+  // Highlighting decorates inert text only; source evidence is preserved byte-for-byte.
+  {
+    const {test,get}=setup();const source='def hello():\r\n    return "<img src=x onerror=alert(1)>" # note\n';
+    test.renderCodePreview('src/example.py',source);
+    assert.equal(get('project-preview-text').textContent,source);
+    assert.match(get('project-preview-language').textContent,/Python/);
+    assert.ok(get('project-preview-text').querySelectorAll('.code-keyword').length);
+    assert.ok(get('project-preview-text').querySelectorAll('.code-string').length);
+    assert.ok(get('project-preview-text').querySelectorAll('.code-comment').length);
+    assert.equal(get('project-preview-text').querySelectorAll('img').length,0);
+    assert.deepEqual(get('project-preview-text').children.map(line=>line.attributes['data-line']),['1','2','3']);
+    test.renderCodePreview('data.json','{"key": 42, "html": "<script>bad()</script>"}');
+    assert.match(get('project-preview-language').textContent,/JSON/);assert.equal(get('project-preview-text').querySelectorAll('script').length,0);
+    assert.ok(get('project-preview-text').querySelectorAll('.code-number').length);
+    const large='x'.repeat(100001);test.renderCodePreview('large.py',large);
+    assert.equal(get('project-preview-text').textContent,large);assert.equal(get('project-preview-text').children.length,0);
+    assert.match(get('project-preview-language').textContent,/large file/);
+    const manyLines='x\r'.repeat(3001);test.renderCodePreview('many.py',manyLines);
+    assert.equal(get('project-preview-text').textContent,manyLines);assert.equal(get('project-preview-text').children.length,0,'CR-only files also honor the DOM line limit');
+    test.clearSubmission();assert.equal(get('project-preview-text').textContent,'');assert.equal(get('project-preview-language').textContent,'');
   }
   console.log('PASS: separate document/project workflows, archive previews and canonical project grading; explicit local Docker tests, unchanged grades, inert output, and stale-result cancellation; native PDF text and SQL preserved verbatim; separate embedded image selection and local crop drafts; partial-view failures explicit; persisted detail settings, stale-request cancellation, safe rendering and unchanged scores during recognition; existing upload/rubric/model/grading/explanation/privacy checks.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

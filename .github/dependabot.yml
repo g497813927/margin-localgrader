@@ -14,3 +14,20 @@ updates:
       time: "08:30"
       timezone: America/New_York
     open-pull-requests-limit: 5
+  - package-ecosystem: pip
+    directory: /runtimes/lint-python
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: npm
+    directory: /runtimes/lint-node
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directories:
+      - /runtimes/lint-python
+      - /runtimes/lint-node
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

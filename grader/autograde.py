@@ -5,7 +5,7 @@ Results describe a process exit, not a grade or a guarantee of test integrity.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import json
 import os
@@ -65,6 +65,35 @@ RUNTIMES = (
             '#!/bin/sh\nset -eu\n# The source is compiled as /work/program before these tests run.\n# Replace inputs and expected outputs for your assignment.\nactual="$(printf "2 3\\n" | /work/program)"\ntest "$actual" = "5"\nactual="$(printf "%s\\n" "-2 2" | /work/program)"\ntest "$actual" = "0"\nprintf "2 checks passed\\n"\n'),
 )
 _BY_ID = {runtime.id: runtime for runtime in RUNTIMES}
+_LINT_IMAGES = {"python": "margin-lint-python:1", "node": "margin-lint-node:1"}
+_LINT_LABELS = {"python": "Ruff", "node": "ESLint", "java": "Java compiler warnings",
+                "c": "C compiler warnings", "cpp": "C++ compiler warnings"}
+
+
+def _lint_runtime(runtime):
+    return replace(runtime, image=_LINT_IMAGES.get(runtime.id, runtime.image))
+
+
+def _lint_script(runtime, source_filename, project_files):
+    files = ([source_filename] if project_files is None else
+             ["project/" + file["path"] for file in project_files
+              if Path(file["path"]).suffix.lower() in runtime.extensions])
+    paths = [shlex.quote("/work/" + path) for path in files]
+    arguments = " ".join(paths)
+    if runtime.id == "python":
+        command = "/usr/bin/env RAYON_NUM_THREADS=1 ruff check --isolated --no-cache --ignore-noqa --target-version py312 --select E4,E7,E9,F --output-format concise -- " + arguments
+    elif runtime.id == "node":
+        command = "/opt/margin/node_modules/.bin/eslint --no-config-lookup --no-inline-config --no-ignore --config /opt/margin/eslint.config.mjs -- " + arguments
+    elif runtime.id == "java":
+        command = "javac -J-Xmx256m -J-XX:ActiveProcessorCount=1 -Xlint:all -proc:none -d /tmp " + arguments
+    else:
+        compiler = "gcc -std=c17 -x c" if runtime.id == "c" else "g++ -std=c++17 -x c++"
+        # Each translation unit is checked independently; no executable is linked or run.
+        lines = ["status=0"]
+        for path in paths:
+            lines.append(compiler + " -fsyntax-only -Wall -Wextra -Wpedantic -I /work/project " + path + " || status=1")
+        return "\n".join(lines + ['exit "$status"', ""])
+    return "exec " + command + "\n"
 
 
 def _project_template(runtime):
@@ -265,7 +294,8 @@ def get_runtimes():
     rows = [{"id": item.id, "label": item.label, "image": item.image,
              "source_filename": item.source_filename, "test_template": item.test_template,
              "project_test_template": _project_template(item), "extensions": list(item.extensions),
-             "installed": False} for item in RUNTIMES]
+             "installed": False, "lint_image": _lint_runtime(item).image,
+             "lint_installed": False, "lint_label": _LINT_LABELS[item.id]} for item in RUNTIMES]
     result = {"available": False, "message": "", "runtimes": rows}
     try:
         with tempfile.TemporaryDirectory(prefix="margin-docker-client-") as config:
@@ -276,6 +306,10 @@ def get_runtimes():
                 if runtime.image not in images:
                     images[runtime.image] = _image(base, runtime)
                 row["installed"] = images[runtime.image] is not None
+                lint_runtime = _lint_runtime(runtime)
+                if lint_runtime.image not in images:
+                    images[lint_runtime.image] = _image(base, lint_runtime)
+                row["lint_installed"] = images[lint_runtime.image] is not None
             result["available"] = True
             result["message"] = "Local Docker is ready. Only installed images can run; Margin never pulls images automatically."
     except (AutogradeError, ProjectError) as exc:
@@ -283,7 +317,7 @@ def get_runtimes():
     return result
 
 
-def _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files=None):
+def _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files=None, *, diagnostics=False):
     if not isinstance(runtime_id, str) or runtime_id not in _BY_ID:
         raise AutogradeError("Select one of the supported local runtimes.")
     runtime = _BY_ID[runtime_id]
@@ -295,8 +329,12 @@ def _validate(runtime_id, source_filename, source_code, test_code, timeout_secon
     elif (not isinstance(source_filename, str) or
             not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,110}\.[A-Za-z0-9]{1,8}", source_filename) or
             Path(source_filename).suffix.lower() not in runtime.extensions or
-            source_filename.lower() == runtime.test_filename.lower()):
+            not diagnostics and source_filename.lower() == runtime.test_filename.lower()):
         raise AutogradeError("Use a simple source filename with the selected language's extension, different from the test filename.")
+    if runtime.id == "java":
+        paths = [source_filename] if project_files is None else [file["path"] for file in project_files]
+        if any(Path(path).suffix.lower() == ".java" and Path(path).suffix != ".java" for path in paths):
+            raise AutogradeError("Java source filenames must use the lowercase .java extension. Rename those files before running tests.")
     for value in (source_code, test_code):
         if not isinstance(value, str) or not value.strip() or len(value) > MAX_CODE_CHARS or "\x00" in value:
             raise AutogradeError("Provide nonblank source and instructor tests, each at most 200,000 characters and without NUL bytes.")
@@ -309,12 +347,15 @@ def _validate(runtime_id, source_filename, source_code, test_code, timeout_secon
     return runtime
 
 
-def _archive(runtime, source_filename, source_code, test_code, project_files=None):
+def _archive(runtime, source_filename, source_code, test_code, project_files=None, *, diagnostics=False):
     output = io.BytesIO()
     members = ([(source_filename, source_code)] if project_files is None else
                [("project/" + file["path"], file["text"]) for file in project_files])
-    members.append((runtime.test_filename, test_code))
-    if project_files is not None and runtime.id == "java":
+    if diagnostics:
+        members.append(("margin-lint.sh", _lint_script(runtime, source_filename, project_files)))
+    else:
+        members.append((runtime.test_filename, test_code))
+    if not diagnostics and project_files is not None and runtime.id == "java":
         sources = ["/work/project/" + file["path"] for file in project_files if file["path"].endswith(".java")]
         command = "javac -J-Xmx256m -J-XX:ActiveProcessorCount=1 -d /work " + " ".join(shlex.quote(path) for path in sources)
         command += " /work/Tests.java && exec java -Xmx256m -XX:ActiveProcessorCount=1 -cp /work Tests\n"
@@ -328,9 +369,9 @@ def _archive(runtime, source_filename, source_code, test_code, project_files=Non
     return output.getvalue()
 
 
-def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None):
+def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None, *, diagnostics=False):
     source_path = source_filename if project_files is None else "project/" + source_filename
-    runtime_command = runtime.command if project_files is None else _project_command(runtime)
+    runtime_command = "exec /bin/sh /work/margin-lint.sh" if diagnostics else (runtime.command if project_files is None else _project_command(runtime))
     return [*base, "run", "--rm", "--pull=never", "--name", name,
             "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user=65534:65534", "--pids-limit=64", "--memory=512m", "--memory-swap=512m", "--cpus=1",
@@ -399,7 +440,7 @@ def _text(value):
     return "".join(ch for ch in value if ch in "\n\r\t" or ord(ch) >= 32 and ord(ch) != 127)
 
 
-def run_autograde(runtime_id, source_filename, source_code, test_code, timeout_seconds=15, project_files=None):
+def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15, project_files=None, *, diagnostics=False):
     result = {"runtime_id": runtime_id, "status": "error", "exit_code": None, "stdout": "", "stderr": "",
               "timed_out": False, "truncated": False, "advisory_only": True,
               "message": "Tests have not run. Model and instructor scores are unchanged."}
@@ -407,8 +448,10 @@ def run_autograde(runtime_id, source_filename, source_code, test_code, timeout_s
         if project_files is not None:
             project_files = validate_project_files(project_files)
             source_filename = normalize_path(source_filename)
-        runtime = _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files)
-        payload = _archive(runtime, source_filename, source_code, test_code, project_files)
+        runtime = _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files, diagnostics=diagnostics)
+        if diagnostics:
+            runtime = _lint_runtime(runtime)
+        payload = _archive(runtime, source_filename, source_code, test_code, project_files, diagnostics=diagnostics)
         with tempfile.TemporaryDirectory(prefix="margin-docker-client-") as config:
             base = _base(config)
             _retry_cleanup(base)
@@ -420,7 +463,7 @@ def run_autograde(runtime_id, source_filename, source_code, test_code, timeout_s
             clean = False
             started = time.monotonic()
             try:
-                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files),
+                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files, diagnostics=diagnostics),
                                   timeout=timeout_seconds + 3, data=payload)
                 run_elapsed = time.monotonic() - started
             finally:
@@ -446,4 +489,20 @@ def run_autograde(runtime_id, source_filename, source_code, test_code, timeout_s
                 result["message"] += " This is a test result, not a grade or proof of test integrity. Model and instructor scores are unchanged."
     except (AutogradeError, ProjectError) as exc:
         result["message"] = str(exc)
+    return result
+
+
+def run_autograde(runtime_id, source_filename, source_code, test_code, timeout_seconds=15, project_files=None):
+    return _run(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files)
+
+
+def run_lint(runtime_id, source_filename, source_code, timeout_seconds=15, project_files=None):
+    result = _run(runtime_id, source_filename, source_code, "fixed local diagnostics", timeout_seconds,
+                  project_files, diagnostics=True)
+    result["diagnostic_label"] = _LINT_LABELS.get(runtime_id, "Code checks") if isinstance(runtime_id, str) else "Code checks"
+    if result["status"] in {"passed", "failed"}:
+        result["message"] = ("Code checks completed. Review all reported warnings and errors; a successful exit can still include warnings. "
+                             "Submitted programs were not run. Model and instructor scores are unchanged.")
+    else:
+        result["message"] = result["message"].replace("Tests", "Code checks").replace("test container", "code-check container").replace("The test", "The code check")
     return result

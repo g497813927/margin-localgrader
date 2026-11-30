@@ -365,3 +365,31 @@ def test_node_project_template_uses_file_url_encoding_for_literal_special_names(
     assert result["status"] == "passed"
     assert 'pathToFileURL("/work/" + process.env.AUTOGRADE_SOURCE).href' in runtime.test_template
     assert "AUTOGRADE_SOURCE=project/src/a#b?c%2e.js" in fake_docker[0][0]
+
+
+@pytest.mark.parametrize("extension", [".JAVA", ".Java", ".jAvA"])
+@pytest.mark.parametrize("project", [False, True])
+def test_java_rejects_mixed_case_entrypoint_before_docker(monkeypatch, extension, project):
+    def forbidden(*args):
+        pytest.fail("Invalid Java filenames must be rejected before querying Docker")
+    monkeypatch.setattr(ag, "_base", forbidden)
+    filename, source = "Submission" + extension, "class Submission {}"
+    files = [{"path": "src/" + filename, "text": source}] if project else None
+    result = ag.run_autograde("java", "src/" + filename if project else filename,
+                              source, "class Tests {}", project_files=files)
+    assert result["status"] == "error" and result["exit_code"] is None
+    assert "lowercase .java" in result["message"]
+    assert result["advisory_only"] is True
+
+
+@pytest.mark.parametrize("extension", [".JAVA", ".Java", ".jAvA"])
+def test_java_rejects_mixed_case_helper_instead_of_silently_omitting_it(monkeypatch, extension):
+    def forbidden(*args):
+        pytest.fail("Invalid Java helpers must be rejected before querying Docker")
+    monkeypatch.setattr(ag, "_base", forbidden)
+    files = [{"path": "src/Submission.java", "text": "class Submission {}"},
+             {"path": "src/Helper" + extension, "text": "class Helper {}"}]
+    result = ag.run_autograde("java", files[0]["path"], files[0]["text"],
+                              "class Tests {}", project_files=files)
+    assert result["status"] == "error" and result["exit_code"] is None
+    assert "lowercase .java" in result["message"]
