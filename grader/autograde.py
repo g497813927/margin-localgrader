@@ -50,10 +50,10 @@ class Runtime:
 RUNTIMES = (
     Runtime("python", "Python 3.12", "python:3.12-slim", "submission.py", (".py",), "tests.py",
             'exec python3 -I /work/tests.py',
-            'import importlib.util\nimport os\n\nspec = importlib.util.spec_from_file_location("submission", "/work/" + os.environ["AUTOGRADE_SOURCE"])\nsubmission = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(submission)\n\n# Replace these assertions with tests for your assignment.\nassert submission.add(2, 3) == 5\nassert submission.add(-2, 2) == 0\nprint("2 checks passed")\n'),
+            'import importlib.util\nimport os\nimport sys\n\nspec = importlib.util.spec_from_file_location("submission", "/work/" + os.environ["AUTOGRADE_SOURCE"])\nsubmission = importlib.util.module_from_spec(spec)\nsys.modules[spec.name] = submission\nspec.loader.exec_module(submission)\n\n# Replace these assertions with tests for your assignment.\nassert submission.add(2, 3) == 5\nassert submission.add(-2, 2) == 0\nprint("2 checks passed")\n'),
     Runtime("node", "Node.js 24", "node:24-bookworm-slim", "submission.js", (".js", ".cjs", ".mjs"), "tests.cjs",
             'exec node /work/tests.cjs',
-            'const assert = require("node:assert/strict");\nconst { pathToFileURL } = require("node:url");\n(async () => {\n  const submission = await import(pathToFileURL("/work/" + process.env.AUTOGRADE_SOURCE).href);\n  // Replace these assertions with tests for your assignment.\n  assert.equal(submission.add(2, 3), 5);\n  assert.equal(submission.add(-2, 2), 0);\n  console.log("2 checks passed");\n})().catch(error => { console.error(error); process.exitCode = 1; });\n'),
+            'const assert = require("node:assert/strict");\nconst { pathToFileURL } = require("node:url");\n(async () => {\n  const submission = await import(pathToFileURL("/work/" + process.env.AUTOGRADE_SOURCE).href);\n  const add = typeof submission.add === "function" ? submission.add : submission.default?.add;\n  assert.equal(typeof add, "function", "Export an add function");\n  // Replace these assertions with tests for your assignment.\n  assert.equal(add(2, 3), 5);\n  assert.equal(add(-2, 2), 0);\n  console.log("2 checks passed");\n})().catch(error => { console.error(error); process.exitCode = 1; });\n'),
     Runtime("java", "Java 21", "eclipse-temurin:21-jdk-jammy", "Submission.java", (".java",), "Tests.java",
             'javac -J-Xmx256m -J-XX:ActiveProcessorCount=1 -d /work "/work/$AUTOGRADE_SOURCE" /work/Tests.java && exec java -Xmx256m -XX:ActiveProcessorCount=1 -cp /work Tests',
             'public class Tests {\n    public static void main(String[] args) {\n        // Match the class name and method to your assignment.\n        if (Submission.add(2, 3) != 5) throw new AssertionError("positive sum");\n        if (Submission.add(-2, 2) != 0) throw new AssertionError("zero sum");\n        System.out.println("2 checks passed");\n    }\n}\n'),
@@ -369,10 +369,10 @@ def _archive(runtime, source_filename, source_code, test_code, project_files=Non
     return output.getvalue()
 
 
-def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None, *, diagnostics=False):
+def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None, *, diagnostics=False, completion_marker=None):
     source_path = source_filename if project_files is None else "project/" + source_filename
     runtime_command = "exec /bin/sh /work/margin-lint.sh" if diagnostics else (runtime.command if project_files is None else _project_command(runtime))
-    return [*base, "run", "--rm", "--pull=never", "--name", name,
+    command = [*base, "run", "--rm", "--pull=never", "--name", name,
             "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user=65534:65534", "--pids-limit=64", "--memory=512m", "--memory-swap=512m", "--cpus=1",
             "--ulimit", f"cpu={timeout_seconds}:{timeout_seconds + 1}", "--ulimit", "fsize=16777216:16777216",
@@ -384,6 +384,13 @@ def _command(base, runtime, image_id, name, source_filename, timeout_seconds, pr
             "-i", "PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "HOME=/tmp", "PYTHONDONTWRITEBYTECODE=1", f"AUTOGRADE_SOURCE={source_path}", "AUTOGRADE_PROJECT=/work/project", "/usr/bin/timeout", "--signal=TERM", "--kill-after=1s",
             f"{timeout_seconds}s", "/bin/sh", "-c", "tar -xf - -C /work && " + runtime_command]
+    if completion_marker is not None:
+        # Capture the program's status separately from Docker/coreutils status codes.
+        # The child still runs inside the same timeout process group and sandbox.
+        supervisor = ('/bin/sh -c "$1"; result=$?; printf "\\n' + completion_marker
+                      + '%s\\n" "$result" >&2; exit 0')
+        command[-3:] = ["/bin/sh", "-c", supervisor, "margin-supervisor", command[-1]]
+    return command
 
 
 def _cleanup(base, name):
@@ -436,7 +443,7 @@ def _retry_cleanup(base):
 def _text(value):
     # Preserve ordinary whitespace; remove terminal escape/control sequences.
     value = value.decode("utf-8", errors="replace")
-    value = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))", "", value)
+    value = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))", "", value)
     return "".join(ch for ch in value if ch in "\n\r\t" or ord(ch) >= 32 and ord(ch) != 127)
 
 
@@ -460,10 +467,11 @@ def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15
             if image_id is None:
                 raise AutogradeError("This runtime image is not installed. Install the displayed image yourself, then check runtimes again.")
             name = "margin-test-" + uuid.uuid4().hex
+            completion_marker = "__MARGIN_EXIT_" + uuid.uuid4().hex + "__:"
             clean = False
             started = time.monotonic()
             try:
-                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files, diagnostics=diagnostics),
+                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files, diagnostics=diagnostics, completion_marker=completion_marker),
                                   timeout=timeout_seconds + 3, data=payload)
                 run_elapsed = time.monotonic() - started
             finally:
@@ -471,7 +479,12 @@ def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15
                 if not clean:
                     with _PENDING_LOCK:
                         _PENDING_CLEANUP.add((base[-1], name))
-            if output["exit_code"] == 124 or (output["exit_code"] == 137 and run_elapsed >= timeout_seconds):
+            completed = re.search(rb"\n" + re.escape(completion_marker.encode("ascii")) + rb"([0-9]{1,3})\n\Z", output["stderr"])
+            program_completed = output["exit_code"] == 0 and completed is not None and int(completed[1]) <= 255
+            if program_completed:
+                output["exit_code"] = int(completed[1])
+                output["stderr"] = output["stderr"][:completed.start()]
+            elif output["exit_code"] == 124 or (output["exit_code"] == 137 and run_elapsed >= timeout_seconds):
                 output["timed_out"] = True
             result.update(exit_code=output["exit_code"], stdout=_text(output["stdout"]), stderr=_text(output["stderr"]),
                           timed_out=output["timed_out"], truncated=output["truncated"])
@@ -481,8 +494,8 @@ def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15
                 result["message"] = "The test exceeded the output limit and was stopped. Scores are unchanged."
             elif output["timed_out"]:
                 result.update(status="timeout", message="The test exceeded its time limit and was stopped. Scores are unchanged.")
-            elif output["exit_code"] in (125, 126, 127):
-                result.update(stdout="", stderr="", message="Docker could not start or execute the selected runtime. Check the installed image. Scores are unchanged.")
+            elif not program_completed and output["exit_code"] in (125, 126, 127):
+                result.update(message="Docker could not start or execute the selected runtime. Check the installed image. Scores are unchanged.")
             else:
                 result.update(status="passed" if output["exit_code"] == 0 else "failed",
                               message="The instructor test process exited successfully." if output["exit_code"] == 0 else "The instructor test process returned a failing exit code.")

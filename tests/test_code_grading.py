@@ -62,7 +62,7 @@ def explanation_payload(submission_type="code"):
     return data
 
 
-@pytest.mark.parametrize("suffix", [".py", ".java", ".c", ".cpp", ".h", ".hpp", ".js", ".ts", ".sql"])
+@pytest.mark.parametrize("suffix", [".py", ".java", ".c", ".cpp", ".h", ".hpp", ".js", ".cjs", ".mjs", ".ts", ".sql"])
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
 def test_source_upload_preserves_indentation_and_whitespace(suffix, encoding):
     result = extract.extract_document("../nested/Example" + suffix.upper(), SOURCE.encode(encoding))

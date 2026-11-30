@@ -10,7 +10,7 @@
   state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
   state.lint = { busy: false, epoch: 0, controller: null, result: null };
   state.submissionMode = "document";
-  state.project = { files: [], filename: "", loading: false, epoch: 0, controller: null };
+  state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
   const selectedEntries = () => state.models.filter((entry) => entry.enabled);
   const currentModels = () => selectedEntries().map((entry) => modelSettings(entry.settings));
@@ -89,7 +89,8 @@
   function clearProject() {
     state.project.epoch += 1; state.project.controller?.abort();
     state.project.controller = null; state.project.loading = false;
-    state.project.files = []; state.project.filename = "";
+    state.project.files = []; state.project.filename = ""; state.project.excludedJava.clear();
+    $("java-compile-sources").hidden = true; $("java-compile-list").replaceChildren();
     $("project-file").value = ""; $("project-browser").hidden = true;
     for (const id of ["project-tree", "project-summary", "project-preview-name", "project-preview-text", "project-preview-language"]) $(id).textContent = "";
     $("autograde-entrypoint").replaceChildren();
@@ -107,7 +108,30 @@
     const files = state.project.files.filter((file) => !runtime?.extensions || runtime.extensions.some((ext) => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
     $("autograde-entrypoint").replaceChildren(...files.map((file) => { const option = node("option", "", file.path); option.value = file.path; return option; }));
     $("autograde-entrypoint").value = files.some((file) => file.path === selected) ? selected : files[0]?.path || "";
-    renderAutogradeControls();
+    renderJavaCompileSources(); renderAutogradeControls();
+  }
+
+  const renderProjectSource = (files) => JSON.stringify(files.map((file) => ({ path: file.path, text: file.text })));
+
+  function renderJavaCompileSources() {
+    const visible = state.submissionMode === "project" && selectedAutogradeRuntime()?.id === "java" && state.project.files.length > 0;
+    $("java-compile-sources").hidden = !visible;
+    $("java-compile-list").replaceChildren();
+    if (!visible) return;
+    const entrypoint = $("autograde-entrypoint").value;
+    state.project.excludedJava.delete(entrypoint);
+    for (const file of state.project.files.filter((item) => item.path.endsWith(".java"))) {
+      const label = node("label", "vision-review-check"), input = node("input");
+      input.type = "checkbox"; input.value = file.path;
+      input.checked = !state.project.excludedJava.has(file.path); input.disabled = file.path === entrypoint;
+      input.addEventListener("change", () => {
+        if (file.path === $("autograde-entrypoint").value) { input.checked = true; return; }
+        if (input.checked) state.project.excludedJava.delete(file.path); else state.project.excludedJava.add(file.path);
+        clearAutograde(false);
+      });
+      label.append(input, node("span", "", file.path + (input.disabled ? " (entrypoint required)" : "")));
+      $("java-compile-list").append(label);
+    }
   }
 
   function renderCodePreview(path, text) {
@@ -164,6 +188,7 @@
       const data = await api("/api/code-project/extract", { method: "POST", body: form, signal: project.controller.signal }, 60000);
       if (epoch !== project.epoch || pageEpoch !== state.pageEpoch || state.submissionMode !== "project") return;
       if (!Array.isArray(data.files) || !data.files.length || data.files.some((item) => !item || typeof item.path !== "string" || !item.path || typeof item.text !== "string") || new Set(data.files.map((item) => item.path)).size !== data.files.length || typeof data.source_text !== "string" || !data.source_text.trim()) throw new Error("The local server returned an invalid code project.");
+      if (data.source_text !== renderProjectSource(data.files)) throw new Error("The local server returned a mismatched project preview.");
       project.files = data.files.map((item) => ({ path: item.path, text: item.text })); project.filename = file.name;
       $("submission-name").value = file.name; $("submission-text").value = data.source_text;
       $("project-tree").replaceChildren(...project.files.map((item) => {
@@ -257,7 +282,7 @@
     status("autograde-status", `Running ${runtime.label} tests locally. Editing the source or tests discards the result; the container remains bounded by its time limit.`);
     try {
       const payload = { runtime_id: runtime.id, source_filename: filename, source_code: source, test_code: tests, timeout_seconds: timeout };
-      if (projectMode) payload.project_files = clone(state.project.files);
+      if (projectMode) payload.project_files = clone(state.project.files.filter((file) => runtime.id !== "java" || !file.path.endsWith(".java") || file.path === filename || !state.project.excludedJava.has(file.path)));
       const result = await api("/api/autograde/run", { ...jsonRequest(payload), signal: review.controller.signal }, (timeout + 90) * 1000);
       if (epoch !== review.epoch || pageEpoch !== state.pageEpoch) return;
       if (!["passed", "failed", "timeout", "error"].includes(result.status) || typeof result.stdout !== "string" || typeof result.stderr !== "string" || typeof result.timed_out !== "boolean" || typeof result.truncated !== "boolean" || !(result.exit_code === null || Number.isInteger(result.exit_code)) || result.advisory_only !== true) throw new Error("The local server returned an invalid test result.");
@@ -1273,7 +1298,7 @@
     const pageEpoch = state.pageEpoch;
     const models = currentModels();
     const payload = { rubric: clone(state.rubric), assignment_details: state.assignmentDetails, grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_type: $("submission-code").checked ? "code" : "text", submission_name: $("submission-name").value.trim() || "Untitled submission" };
-    if (state.submissionMode === "project") payload.project_files = clone(state.project.files);
+    if (state.submissionMode === "project") { payload.project_files = clone(state.project.files); payload.text = renderProjectSource(state.project.files); }
     state.grading = true; setBusy(true);
     $("grade-button-label").textContent = "Comparing locally…";
     $("grade-button-icon").textContent = "";
@@ -1326,7 +1351,7 @@
     for (const type of ["dragenter", "dragover"]) projectDrop.addEventListener(type, (event) => { event.preventDefault(); if (!state.busy) projectDrop.classList.add("dragover"); });
     for (const type of ["dragleave", "drop"]) projectDrop.addEventListener(type, (event) => { event.preventDefault(); projectDrop.classList.remove("dragover"); });
     projectDrop.addEventListener("drop", (event) => { event.preventDefault(); projectDrop.classList.remove("dragover"); if (event.dataTransfer.files.length > 1) { status("project-status", "Choose one project archive at a time.", true); return; } return extractProject(event.dataTransfer.files[0]); });
-    $("autograde-entrypoint").addEventListener("change", clearAutograde);
+    $("autograde-entrypoint").addEventListener("change", () => { clearAutograde(); renderJavaCompileSources(); });
     $("autograde-panel").addEventListener("toggle", () => {
       if ($("autograde-panel").open && $("submission-code").checked && !state.autograde.loaded) return refreshAutogradeRuntimes();
     });

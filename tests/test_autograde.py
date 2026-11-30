@@ -393,3 +393,42 @@ def test_java_rejects_mixed_case_helper_instead_of_silently_omitting_it(monkeypa
                               "class Tests {}", project_files=files)
     assert result["status"] == "error" and result["exit_code"] is None
     assert "lowercase .java" in result["message"]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 124, 125, 126, 127, 137])
+def test_program_exit_status_is_distinct_from_watchdog_and_docker(fake_docker, monkeypatch, exit_code):
+    import re
+    def capture(command, **kwargs):
+        stderr = b"program diagnostic"
+        if "run" in command:
+            supervisor = command[command.index("margin-supervisor") - 1]
+            marker = re.search(r"__MARGIN_EXIT_[a-f0-9]+__:", supervisor)[0]
+            stderr += b"\n" + marker.encode() + str(exit_code).encode() + b"\n"
+        return {"exit_code": 0, "stdout": b"program output", "stderr": stderr,
+                "timed_out": False, "truncated": False}
+    monkeypatch.setattr(ag, "_capture", capture)
+    result = ag.run_autograde("python", "x.py", "source", "tests")
+    assert result["exit_code"] == exit_code and not result["timed_out"]
+    assert result["status"] == ("passed" if exit_code == 0 else "failed")
+    assert result["stderr"] == "program diagnostic"
+    assert result["stdout"] == "program output"
+
+
+@pytest.mark.parametrize("exit_code", [125, 126, 127])
+def test_docker_startup_failure_keeps_diagnostics(fake_docker, monkeypatch, exit_code):
+    def capture(command, **kwargs):
+        return {"exit_code": exit_code if "run" in command else 0,
+                "stdout": b"", "stderr": b"runtime unavailable", "timed_out": False, "truncated": False}
+    monkeypatch.setattr(ag, "_capture", capture)
+    result = ag.run_autograde("python", "x.py", "source", "tests")
+    assert result["status"] == "error" and not result["timed_out"]
+    assert result["stderr"] == "runtime unavailable"
+
+
+def test_output_sanitizer_handles_repeated_unterminated_osc_in_linear_time():
+    import time
+    started = time.monotonic()
+    result = ag._text(b"\x1b]" * (ag.MAX_OUTPUT_BYTES // 2))
+    assert time.monotonic() - started < 1
+    assert result == "]" * (ag.MAX_OUTPUT_BYTES // 2)
+    assert ag._text(b"before\x1b]title\x07after\x1b]title\x1b\\end") == "beforeafterend"

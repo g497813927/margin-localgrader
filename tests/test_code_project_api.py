@@ -1,6 +1,7 @@
 """Synthetic archives across extraction, model review and separate local tests."""
 import importlib
 import io
+import json
 import tempfile
 import zipfile
 
@@ -97,3 +98,23 @@ def test_project_upload_blocks_cross_origin():
     response = client.post("/api/code-project/extract", files={"file": ("synthetic.zip", archive())},
                            headers={"Origin": "https://example.com"})
     assert response.status_code == 403
+
+
+def test_windows_project_source_survives_textarea_and_compare(monkeypatch):
+    source = '# Windows source 世界\r\nvalue = "quoted"\r\n'
+    project = imported([("windows.py", source)])
+    assert json.loads(project["source_text"]) == project["files"]
+    assert next(file["text"] for file in project["files"] if file["path"] == "windows.py") == source
+    # Browsers normalize literal CR/CRLF in textarea values. JSON contains escapes instead.
+    data = payload(project)
+    data["text"] = data["text"].replace("\r\n", "\n").replace("\r", "\n")
+    seen = []
+    def predict(settings, state, questions):
+        seen.append(state)
+        return {"answers": {key: {"probabilities": {"r0": .9, "r1": .1}} for key in questions}}
+    monkeypatch.setattr(module.providers, "predict", predict)
+    monkeypatch.setattr(module, "require_stable_decision_runtimes", lambda settings: None)
+    response = client.post("/api/compare", json=data)
+    assert response.status_code == 200, response.text
+    assert all(row["ok"] for row in response.json()["results"])
+    assert len(seen) == 2

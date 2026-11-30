@@ -4,6 +4,7 @@ SOURCE_LANGUAGES = {
     '.py': 'Python', '.java': 'Java', '.c': 'C', '.h': 'C/C++',
     '.cpp': 'C++', '.cc': 'C++', '.cxx': 'C++', '.hpp': 'C++',
     '.cs': 'C#', '.js': 'JavaScript', '.jsx': 'JavaScript',
+    '.cjs': 'JavaScript', '.mjs': 'JavaScript',
     '.ts': 'TypeScript', '.tsx': 'TypeScript', '.go': 'Go', '.rs': 'Rust',
     '.swift': 'Swift', '.kt': 'Kotlin', '.kts': 'Kotlin', '.rb': 'Ruby',
     '.php': 'PHP', '.sql': 'SQL', '.sh': 'Shell', '.bash': 'Shell',
@@ -15,7 +16,8 @@ SOURCE_LANGUAGES = {
 CODE_REVIEW_GUIDANCE = (
     'Review the submitted source code statically against the assignment and this criterion only. '
     'This model review receives source code only; it does not receive compilation or execution results '
-    'from any separate local tests. '
+    'from any separate local tests. A project is a JSON array of path/text records; '
+    'interpret each text string as the exact contents of its named source file. '
     'Infer behavior from visible control flow, data structures and expressions; distinguish such '
     'inferences from observed runtime results. Do not claim compilation success, passing tests, '
     'measured performance, or failures caused by an environment you cannot inspect. '

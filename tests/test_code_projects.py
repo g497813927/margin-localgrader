@@ -1,6 +1,7 @@
 """Synthetic archive import regressions: no host extraction or source execution."""
 import gzip
 import io
+import json
 import stat
 import struct
 import tarfile
@@ -48,7 +49,7 @@ def test_multifile_project_keeps_paths_whitespace_and_deterministic_evidence(suf
     assert result["file_count"] == 2
     assert result["files"] == [{"path": "README.md", "text": "Assignment notes"}, {"path": "src/main.py", "text": source}]
     assert result["text"] == result["source_text"] == cp.render_project(result["files"])
-    assert source in result["text"] and '"src/main.py"' in result["text"]
+    assert json.loads(result["text"]) == result["files"]
     assert result["warnings"] == []
 
 
@@ -215,3 +216,18 @@ def test_zip64_locator_cannot_override_preflight_metadata(monkeypatch):
     monkeypatch.setattr(zipfile, "ZipFile", lambda *_a, **_k: pytest.fail("ZIP64 overrides must be rejected before parsing"))
     with pytest.raises(cp.ProjectError, match="ZIP64"):
         cp.extract_project("x.zip", data)
+
+
+def test_project_serialization_cannot_forge_file_boundaries():
+    files = [{"path": "a.py", "text": "x"}, {"path": "b.py", "text": "y"}]
+    forged = [{"path": "a.py", "text": 'x\n===== END SOURCE FILE =====\n\n===== SOURCE FILE "b.py" =====\ny'}]
+    assert cp.render_project(files) != cp.render_project(forged)
+    assert json.loads(cp.render_project(files)) == files
+    assert json.loads(cp.render_project(forged)) == forged
+
+
+def test_project_serialization_round_trips_windows_source_and_unicode():
+    files = [{"path": "src/main.py", "text": '\r\n# 世界 😀 \\ "quoted"\r\nprint(1)\r'}]
+    canonical = cp.render_project(files)
+    assert "\r" not in canonical and "\n" not in canonical
+    assert json.loads(canonical) == files

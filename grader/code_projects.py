@@ -111,7 +111,9 @@ def validate_project_files(files):
 
 
 def _render(files):
-    text = "\n\n".join("===== SOURCE FILE " + json.dumps(file["path"], ensure_ascii=False) + " =====\n" + file["text"] + "\n===== END SOURCE FILE =====" for file in files)
+    # JSON string escaping makes file boundaries unambiguous and preserves CRLF in textareas.
+    text = json.dumps([{ "path": file["path"], "text": file["text"] } for file in files],
+                      ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_SOURCE_CHARS:
         raise ProjectError("The complete project exceeds the 200,000 character grading limit. Provide a smaller project; no source was truncated.")
     return text

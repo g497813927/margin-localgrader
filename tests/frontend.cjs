@@ -820,7 +820,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(get('submission-text').value,'');
     const html=fs.readFileSync(require('node:path').join(__dirname,'../grader/static/index.html'),'utf8');
     const accept=html.match(/id="submission-file"[^>]*accept="([^"]+)"/)[1].split(',');
-    for(const extension of ['.py','.java','.cpp','.js','.sql'])assert.ok(accept.includes(extension));
+    for(const extension of ['.py','.java','.cpp','.js','.cjs','.mjs','.sql'])assert.ok(accept.includes(extension));
     assert.ok(!accept.includes('.ipynb'));
   }
   // The code mode and original whitespace travel together to grading and explanations.
@@ -948,11 +948,39 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     }
     assert.equal(JSON.stringify({result:test.state.result,overrides:test.state.overrides,files:test.state.project.files,source:get('submission-text').value}),before);
   }
+  // Java compile selection affects tests only, never model review or lint evidence.
+  {
+    const {test,get,pending,result}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    const files=[{path:'Main.java',text:'public class Main {}\r\n'},{path:'README.md',text:'resource'},{path:'Tests.java',text:'public class Tests {}\r\n'}];
+    test.state.project.files=files;get('submission-text').value=JSON.stringify(files);
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',label:'Java',installed:true,extensions:['.java'],lint_installed:true,lint_label:'Java compiler warnings'}];
+    get('autograde-runtime').value='java';get('autograde-entrypoint').value='Main.java';get('autograde-timeout').value='15';get('autograde-tests').value='public class Tests { public static void main(String[] args) {} }';
+    test.renderProjectEntrypoints();assert.equal(get('java-compile-sources').hidden,false);
+    const choices=get('java-compile-list').querySelectorAll('input');assert.equal(choices.length,2);
+    assert.ok(choices.every(input=>input.checked));assert.equal(choices[0].disabled,true);assert.equal(choices[1].disabled,false);
+    test.state.result=result;test.state.overrides={c:{points:7,note:'Keep score'}};
+    const before=JSON.stringify({result:test.state.result,overrides:test.state.overrides});
+    const stale=test.runAutograde(),old=pending();assert.deepEqual(JSON.parse(old.options.body).project_files,files);
+    choices[1].checked=false;choices[1].listeners.get('change')();assert.equal(old.options.signal.aborted,true);
+    respond(old,{status:'passed',exit_code:0,stdout:'Stale tests',stderr:'',timed_out:false,truncated:false,advisory_only:true});await stale;
+    assert.equal(test.state.autograde.result,null);assert.equal(get('autograde-result').hidden,true);
+    const testing=test.runAutograde(),testPayload=JSON.parse(pending().options.body);
+    assert.deepEqual(testPayload.project_files,files.slice(0,2));assert.equal(testPayload.source_code,files[0].text);
+    respond(pending(),{status:'passed',exit_code:0,stdout:'Passed',stderr:'',timed_out:false,truncated:false,advisory_only:true});await testing;
+    const linting=test.runLint();assert.deepEqual(JSON.parse(pending().options.body).project_files,files);
+    respond(pending(),{status:'passed',exit_code:0,stdout:'Checked all',stderr:'',timed_out:false,truncated:false,advisory_only:true});await linting;
+    assert.equal(JSON.stringify({result:test.state.result,overrides:test.state.overrides}),before);
+    const grading=test.grade(),gradePayload=JSON.parse(pending().options.body);assert.deepEqual(gradePayload.project_files,files);assert.deepEqual(JSON.parse(gradePayload.text),files);
+    respond(pending(),{results:gradePayload.models.map(model=>({label:model.model,ok:true,result})),comparison:[]});await grading;
+    get('autograde-entrypoint').value='Tests.java';get('autograde-entrypoint').listeners.get('change')();
+    const required=get('java-compile-list').querySelectorAll('input').find(input=>input.value==='Tests.java');assert.equal(required.checked,true);assert.equal(required.disabled,true);
+    test.clearSubmission();assert.equal(test.state.project.excludedJava.size,0);assert.equal(get('java-compile-sources').hidden,true);
+  }
   // Document review and Code project have distinct import and execution paths.
   {
     const {test,get,pending,requests,result}=setup();test.bindEvents();
-    const files=[{path:'src/main.py',text:'def add(a, b):\n    return a + b\n'},{path:'src/__init__.py',text:''},{path:'README.md',text:'<script>literal project text</script>'}];
-    const canonical='Synthetic canonical project source\n'+files.map(f=>f.path+'\n'+f.text).join('\n');
+    const files=[{path:'src/main.py',text:'def add(a, b):\r\n    return a + b\r\n# 世界 \"quoted\"\r\n'},{path:'src/__init__.py',text:''},{path:'README.md',text:'<script>literal project text</script>'}];
+    const canonical=JSON.stringify(files);
     get('submission-text').value='Old document';get('mode-project').listeners.get('click')();
     assert.equal(test.state.submissionMode,'project');assert.equal(get('document-input').hidden,true);assert.equal(get('project-input').hidden,false);assert.equal(get('submission-text').value,'');assert.equal(get('submission-code').checked,true);assert.equal(requests.length,0);
     const uploading=test.extractProject({name:'project.tar.gz',size:100});
@@ -989,9 +1017,9 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     if(action==='pagehide')windowEvents.get('pagehide')();
     if(action==='replace')newer=test.extractProject({name:'new.zip',size:100});
     assert.equal(old.options.signal.aborted,true,action+' cancels old archive response');
-    respond(old,{files:[{path:'old.py',text:'old source'}],source_text:'old canonical',warnings:[]});await uploading;
+    respond(old,{files:[{path:'old.py',text:'old source'}],source_text:JSON.stringify([{path:'old.py',text:'old source'}]),warnings:[]});await uploading;
     assert.equal(test.state.project.files.length,0);assert.equal(get('submission-text').value,'');assert.equal(get('project-preview-text').textContent,'');
-    if(action==='replace'){assert.equal(test.state.project.loading,true,'Old completion cannot reset a new import');respond(pending(),{files:[{path:'new.py',text:'new source'}],source_text:'new canonical',warnings:[]});await newer;assert.equal(test.state.project.filename,'new.zip');assert.equal(requests.length,2);}
+    if(action==='replace'){assert.equal(test.state.project.loading,true,'Old completion cannot reset a new import');respond(pending(),{files:[{path:'new.py',text:'new source'}],source_text:JSON.stringify([{path:'new.py',text:'new source'}]),warnings:[]});await newer;assert.equal(test.state.project.filename,'new.zip');assert.equal(requests.length,2);}
   }
   {
     const {test,get,pending,requests}=setup();test.bindEvents();test.selectSubmissionMode('project');
