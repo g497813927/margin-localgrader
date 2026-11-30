@@ -1,14 +1,14 @@
 FROM eclipse-temurin:21-jdk-jammy
 ARG MAVEN_VERSION=3.10.2
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+# Reviewed official release digest; update the version and this pin together.
 RUN set -eu; \
     base="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"; \
     curl --fail --location --proto '=https' --proto-redir '=https' --max-time 240 "$base" -o /tmp/maven.tar.gz; \
-    curl --fail --location --proto '=https' --proto-redir '=https' --max-time 60 "$base.sha512" -o /tmp/maven.sha512; \
-    printf '%s  /tmp/maven.tar.gz\n' "$(awk '{print $1}' /tmp/maven.sha512)" | sha512sum --check --strict; \
+    printf '%s\n' '57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119  /tmp/maven.tar.gz' | sha512sum --check --strict; \
     tar -xzf /tmp/maven.tar.gz -C /opt; \
     mv "/opt/apache-maven-${MAVEN_VERSION}" /opt/maven; \
-    rm /tmp/maven.tar.gz /tmp/maven.sha512
+    rm /tmp/maven.tar.gz
 COPY student-maven/pom.xml student-maven/pom-defaults.xml /opt/margin/seed/
 COPY student-build-tools/seed-src /opt/margin/seed/src
 COPY student-build-tools/BuildReport.java /opt/margin/BuildReport.java

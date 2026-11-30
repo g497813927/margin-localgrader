@@ -286,20 +286,36 @@ def test_python_coverage_includes_import_time_source_and_package_initialization(
     assert "test_constant.py executed lines:" not in result.stdout
 
 
+@pytest.mark.parametrize("coverage", [False, True])
+def test_python_package_named_trace_does_not_collide_with_coverage_helper(tmp_path, coverage):
+    project = [
+        {"path": "trace/__init__.py", "text": "VALUE = sum([3, 4])\n"},
+        {"path": "trace/test_value.py", "text": "import unittest\nfrom . import VALUE\nclass Check(unittest.TestCase):\n def test_value(self):\n  import trace\n  self.assertEqual((VALUE, trace.VALUE), (7, 7))\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["trace/test_value.py"], coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "trace.test_value.Check" in result.stderr
+    if coverage:
+        assert "trace/__init__.py executed lines: 1" in result.stdout
+        assert "trace/test_value.py executed lines:" not in result.stdout
+    else:
+        assert "Local Python coverage" not in result.stdout
+
+
 @pytest.mark.parametrize("separator", ["/", "\\"])
 def test_python_coverage_normalizes_native_trace_paths(separator, capsys):
     shell = student_tests._script("python", files(), ["test_add.py"], True)
     code = shell.split("<<'MARGIN_PYTHON'\n", 1)[1].rsplit("MARGIN_PYTHON\n", 1)[0]
     root = "C:/work/project" if separator == "\\" else "/work/project"
     tree = ast.parse(code.replace("/work/project", root))
-    coverage = next(node for node in tree.body if isinstance(node, ast.If))
+    coverage = [node for node in tree.body if isinstance(node, ast.If)][-1]
     counts = {(path.replace("/", separator), line): 1 for path, line in [
         (root + "/add.py", 1), (root + "/add.py", 3),
         (root + "/test_add.py", 1), (root + "-outside/other.py", 5),
     ]}
     tracer = SimpleNamespace(runfunc=lambda run: run(), results=lambda: SimpleNamespace(counts=counts))
     namespace = {"os": SimpleNamespace(sep=separator), "EXCLUDED_PATHS": [root + "/test_add.py"],
-                 "trace": SimpleNamespace(Trace=lambda **kwargs: tracer), "run_selected_tests": lambda: None}
+                 "_coverage_trace": SimpleNamespace(Trace=lambda **kwargs: tracer), "run_selected_tests": lambda: None}
     exec(compile(ast.Module(body=coverage.body, type_ignores=[]), "<synthetic-coverage>", "exec"), namespace)
     output = capsys.readouterr().out
     assert "add.py executed lines: 1, 3" in output

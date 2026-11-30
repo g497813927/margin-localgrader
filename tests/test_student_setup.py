@@ -299,3 +299,33 @@ def test_direct_java_jacoco_versions_match_build_runtime():
                     for plugin in pom.findall(".//m:plugin", namespace)
                     if plugin.findtext("m:artifactId", namespaces=namespace) == "jacoco-maven-plugin")
     assert versions == [expected, expected]
+
+
+@pytest.mark.parametrize("runtime, algorithm, archive, extraction", [
+    ("maven", "sha512", "maven.tar.gz", "tar -xzf"),
+    ("gradle", "sha256", "gradle.zip", "jar --extract"),
+])
+def test_build_tool_release_archives_require_fixed_digest_before_extraction(runtime, algorithm, archive, extraction, tmp_path):
+    source = (ROOT / f"runtimes/student-{runtime}/Dockerfile").read_text()
+    length = 128 if algorithm == "sha512" else 64
+    pins = re.findall(r"'([a-f0-9]{" + str(length) + r"})  /tmp/" + re.escape(archive) + r"'", source)
+    assert len(pins) == 1
+    assert "RUN set -eu;" in source
+    assert source.index(algorithm + "sum --check --strict") < source.index(extraction)
+    assert not re.search(r"curl[^\n]+\.sha(?:1|256|512)", source)
+    assert not re.search(r"(?:ARG|ENV)\s+\w*(?:SHA|HASH|DIGEST|CHECKSUM)", source, re.IGNORECASE)
+    assert '--proto \'=https\'' in source and '--proto-redir \'=https\'' in source
+    # Exercise the actual checksum checker with changed release bytes. Hash pins
+    # must fail closed even when a download itself completed successfully.
+    checker = shutil.which("g" + algorithm + "sum") or shutil.which(algorithm + "sum")
+    if checker is None:
+        pytest.skip("The platform lacks the GNU checksum executable used by the Linux image")
+    help_result = subprocess.run([checker, "--help"], text=True, capture_output=True, timeout=10)
+    if "--strict" not in help_result.stdout:
+        pytest.skip("The platform checksum tool does not provide GNU --strict verification")
+    changed = tmp_path / archive
+    changed.write_bytes(b"Changed release archive for a synthetic negative check")
+    result = subprocess.run([checker, "--check", "--strict"], input=f"{pins[0]}  {changed}\n",
+                            text=True, capture_output=True, timeout=10)
+    assert result.returncode != 0
+    assert "FAILED" in result.stdout

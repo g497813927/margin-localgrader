@@ -1,16 +1,16 @@
 FROM eclipse-temurin:21-jdk-jammy
 ARG GRADLE_VERSION=9.9.3
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+# Reviewed official release digest; update the version and this pin together.
 RUN set -eu; \
     base="https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"; \
     curl --fail --location --proto '=https' --proto-redir '=https' --max-time 240 "$base" -o /tmp/gradle.zip; \
-    curl --fail --location --proto '=https' --proto-redir '=https' --max-time 60 "$base.sha256" -o /tmp/gradle.sha256; \
-    printf '%s  /tmp/gradle.zip\n' "$(awk '{print $1}' /tmp/gradle.sha256)" | sha256sum --check --strict; \
+    printf '%s\n' '4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b  /tmp/gradle.zip' | sha256sum --check --strict; \
     cd /opt; jar --extract --file /tmp/gradle.zip; \
     mv "gradle-${GRADLE_VERSION}" gradle; chmod a+x /opt/gradle/bin/gradle; \
     printf '%s\n' "$GRADLE_VERSION" > /opt/gradle/margin-version; \
     chmod a+r /opt/gradle/margin-version; \
-    rm /tmp/gradle.zip /tmp/gradle.sha256
+    rm /tmp/gradle.zip
 COPY student-gradle/build.gradle student-gradle/settings.gradle student-gradle/gradle.properties /opt/margin/seed/
 COPY student-build-tools/seed-src /opt/margin/seed/src
 COPY student-build-tools/BuildReport.java /opt/margin/BuildReport.java

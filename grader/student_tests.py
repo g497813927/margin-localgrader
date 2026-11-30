@@ -160,7 +160,11 @@ def _script(runtime_id, files, paths, coverage):
             groups.setdefault(parent, []).append(root + path)
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
-        worker = '''import importlib, importlib.util, os, sys, unittest, trace
+        worker = '''import importlib, importlib.util, os, sys, unittest
+if COVERAGE:
+    import trace as _coverage_trace
+    # Keep the helper privately without reserving a student's package name.
+    sys.modules.pop("trace", None)
 sys.path.insert(0, "/work/project")
 
 def load_selected(path, index):
@@ -198,7 +202,7 @@ def run_selected_tests():
     return unittest.TextTestRunner(verbosity=2).run(suite)
 
 if COVERAGE:
-    tracer = trace.Trace(count=True, trace=False)
+    tracer = _coverage_trace.Trace(count=True, trace=False)
     result = tracer.runfunc(run_selected_tests)
     counts = {(path.replace(os.sep, "/"), line) for path, line in tracer.results().counts}
     tested = {path for path, line in counts if path.startswith("/work/project/") and path not in EXCLUDED_PATHS}
