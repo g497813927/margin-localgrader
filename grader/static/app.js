@@ -134,15 +134,15 @@
     }
   }
 
-  function renderCodePreview(path, text) {
+  function paintCodePreview(path, text, prefix) {
     const extension = path.split(".").pop().toLowerCase();
     const language = { py: "Python", java: "Java", c: "C", h: "C/C++", cpp: "C++", cc: "C++", cxx: "C++", hpp: "C++", js: "JavaScript", cjs: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", sql: "SQL", json: "JSON" }[extension];
-    const preview = $("project-preview-text"); preview.textContent = "";
-    $("project-preview-language").textContent = language ? `${language} · read-only` : "Plain text · read-only";
+    const preview = $(`${prefix}-text`); preview.textContent = "";
+    $(`${prefix}-language`).textContent = language ? `${language} · read-only` : "Plain text · read-only";
     if (!text) { preview.textContent = "(Empty file)"; return; }
     // Keep large files complete while bounding highlighting work and DOM nodes.
     if (text.length > 100000 || (text.match(/\r\n|\n|\r/g) || []).length > 3000) {
-      preview.textContent = text; $("project-preview-language").textContent = "Plain text · large file · read-only"; return;
+      preview.textContent = text; $(`${prefix}-language`).textContent = "Plain text · large file · read-only"; return;
     }
     let lineNumber = 1, line = node("span", "code-line"), tokens = 0;
     line.setAttribute("data-line", lineNumber); preview.append(line);
@@ -158,7 +158,7 @@
     const pattern = /\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*|#[^\r\n]*|--[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\b[A-Za-z_$][\w$]*\b|\b\d+(?:\.\d+)?\b/g;
     let cursor = 0;
     for (const match of text.matchAll(pattern)) {
-      if (++tokens > 20000) { preview.textContent = text; $("project-preview-language").textContent = "Plain text · large file · read-only"; return; }
+      if (++tokens > 20000) { preview.textContent = text; $(`${prefix}-language`).textContent = "Plain text · large file · read-only"; return; }
       append(text.slice(cursor, match.index)); const value = match[0];
       const comment = value.startsWith("/*") || value.startsWith("//") || (extension === "py" && value.startsWith("#")) || (extension === "sql" && value.startsWith("--"));
       const kind = comment ? "code-comment" : /^["'`]/.test(value) ? "code-string" : /^\d/.test(value) ? "code-number" : keywords.has(extension === "sql" ? value.toLowerCase() : value) ? "code-keyword" : "";
@@ -167,11 +167,89 @@
     append(text.slice(cursor));
   }
 
-  function showProjectFile(path) {
+  function renderCodePreview(path, text, options = {}) {
+    const prefix = options.prefix || "project-preview";
+    paintCodePreview(path, text, prefix);
+    const issue = $(`${prefix}-issue`); issue.textContent = options.message || ""; issue.hidden = !options.message;
+    if (!options.line) return;
+    const preview = $(`${prefix}-text`);
+    let target = [...preview.children].find((item) => item.getAttribute("data-line") === String(options.line));
+    if (!target) {
+      // Large-file fallback: keep all source, adding only three bounded spans.
+      let line = 1, start = 0, end = text.length;
+      for (const match of text.matchAll(/\r\n|\n|\r/g)) {
+        if (line === options.line) { end = match.index + match[0].length; break; }
+        line += 1; start = match.index + match[0].length;
+      }
+      if (line !== options.line) return;
+      target = node("span", "code-line", text.slice(start, end)); target.setAttribute("data-line", options.line);
+      preview.textContent = ""; preview.append(node("span", "", text.slice(0, start)), target, node("span", "", text.slice(end)));
+    }
+    target.className += " code-target-line"; target.setAttribute("tabindex", "-1");
+    target.setAttribute("aria-label", `Line ${options.line}: ${options.message || "Code issue"}`);
+    target.focus({ preventScroll: true }); target.scrollIntoView({ block: "center", behavior: "auto" });
+  }
+
+  function renderLintFindings(result, payload, epoch) {
+    const projectMode = Array.isArray(payload.project_files);
+    const files = projectMode ? payload.project_files : [{ path: payload.source_filename, text: payload.source_code }];
+    const byPath = new Map(files.map((file) => [file.path, file]));
+    const lineCounts = new Map(files.map((file) => [file.path, (file.text.match(/\r\n|\n|\r/g) || []).length + 1]));
+    const resolvePath = (raw) => {
+      raw = raw.trim();
+      if (/[:\\\u0000-\u001f]/.test(raw) || raw.split("/").some((part) => part === ".." || part === ".")) return null;
+      const prefix = projectMode ? (raw.startsWith("/work/project/") ? "/work/project/" : "project/") : "/work/";
+      // Runtime prefixes identify the submitted root, even if the project itself
+      // contains another folder named project. Never resolve that prefix as a file.
+      if (raw.startsWith(prefix)) {
+        const path = raw.slice(prefix.length);
+        return byPath.has(path) ? path : null;
+      }
+      return byPath.has(raw) ? raw : null;
+    };
+    const seen = new Set(), findings = [];
+    const add = (path, line, column, message) => {
+      const file = byPath.get(path); if (!file || findings.length >= 200) return;
+      line = Number(line); column = column == null ? null : Number(column);
+      if (!Number.isSafeInteger(line) || line < 1 || line > lineCounts.get(path) || (column !== null && (!Number.isSafeInteger(column) || column < 1 || column > 200001))) return;
+      message = message.trim().slice(0, 1000);
+      const key = JSON.stringify([path, line, column, message]); if (seen.has(key) || findings.length >= 200) return;
+      seen.add(key); findings.push({ path, line, column, message });
+    };
+    for (const output of [result.stdout, result.stderr]) {
+      let header = null;
+      for (const line of output.slice(0, 100000).split(/\r?\n/)) {
+        const located = line.match(/^(.+?):(\d+)(?::(\d+))?:\s*(.+)$/);
+        if (located) { add(resolvePath(located[1]), located[2], located[3], located[4]); continue; }
+        const stylish = line.match(/^\s*(\d+):(\d+)\s+(error|warning)\s+(.+)$/);
+        if (stylish && header) { add(header, stylish[1], stylish[2], `${stylish[3]}: ${stylish[4]}`); continue; }
+        header = resolvePath(line);
+      }
+    }
+    const list = $("lint-findings"); list.replaceChildren(); list.hidden = !findings.length;
+    for (const finding of findings) {
+      const button = node("button", "lint-finding", `${finding.path}:${finding.line}${finding.column ? `:${finding.column}` : ""} — ${finding.message}`); button.type = "button";
+      button.addEventListener("click", () => {
+        if (epoch !== state.lint.epoch || projectMode !== (state.submissionMode === "project")) return;
+        const file = byPath.get(finding.path);
+        if (projectMode) {
+          if (!state.project.files.some((current) => current.path === file.path && current.text === file.text)) return;
+          showProjectFile(finding.path, finding);
+        } else {
+          if ($("submission-text").value !== file.text || $("autograde-filename").value.trim() !== file.path) return;
+          $("lint-source").hidden = false; $("lint-source-name").textContent = file.path;
+          renderCodePreview(file.path, file.text, { ...finding, prefix: "lint-source" });
+        }
+      });
+      list.append(button);
+    }
+  }
+
+  function showProjectFile(path, options = {}) {
     const file = state.project.files.find((item) => item.path === path);
     if (!file) return;
     $("project-preview-name").textContent = file.path;
-    renderCodePreview(file.path, file.text);
+    renderCodePreview(file.path, file.text, options);
     for (const button of $("project-tree").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === path));
   }
 
@@ -220,6 +298,10 @@
     const review = state.lint; review.epoch += 1; review.controller?.abort();
     review.controller = null; review.busy = false; review.result = null;
     $("lint-result").hidden = true;
+    $("lint-findings").replaceChildren(); $("lint-findings").hidden = true; $("lint-source").hidden = true;
+    for (const id of ["lint-source-name", "lint-source-language", "lint-source-text", "lint-source-issue", "project-preview-issue"]) $(id).textContent = "";
+    $("project-preview-issue").hidden = true;
+    for (const target of $("project-preview-text").querySelectorAll(".code-target-line")) { target.className = "code-line"; target.removeAttribute("tabindex"); target.removeAttribute("aria-label"); }
     for (const id of ["lint-result-title", "lint-result-detail", "lint-stdout", "lint-stderr"]) $(id).textContent = "";
     status("lint-status", ""); renderAutogradeControls();
   }
@@ -322,6 +404,7 @@
       $("lint-result-detail").textContent = [typeof result.diagnostic_label === "string" ? result.diagnostic_label : runtime.lint_label || "Local code checks", result.exit_code === null ? "No exit code." : `Exit code: ${result.exit_code}.`, result.truncated ? "Output was truncated at the local output limit." : "", typeof result.message === "string" ? result.message : "", "Review warnings below even when the checker exits successfully. Model and instructor scores are unchanged."].filter(Boolean).join(" ");
       $("lint-stdout").textContent = result.stdout || "(No standard output)";
       $("lint-stderr").textContent = result.stderr || "(No standard error)";
+      renderLintFindings(result, payload, epoch);
       $("lint-result").hidden = false;
       status("lint-status", "Local code checks finished. Findings are advisory and do not assign or deduct points.", result.status !== "passed");
     } catch (error) { if (epoch === review.epoch && pageEpoch === state.pageEpoch) status("lint-status", error.message, true); }
