@@ -16,6 +16,12 @@ client = TestClient(app_module.app)
 HTTP_CLIENT = httpx.Client
 
 
+@pytest.fixture(autouse=True)
+def isolate_optional_apple_server(monkeypatch):
+    # Portable tests must never query a developer's model service or license.
+    monkeypatch.setattr(explanations.apple_fm, "status", lambda *args: {"ready": False})
+
+
 def comparison_payload():
     levels = [
         {"id": "full", "label": "Complete", "points": 9, "description": "Explains the mechanism and impact."},
@@ -128,7 +134,7 @@ def test_stable_ollama_ignores_decision_runtime_transitions(monkeypatch):
 def test_defaults_use_enabled_quiet_local_qwen38():
     defaults = client.get("/api/defaults").json()
     assert DEFAULT_EXPLANATION_MODEL == "qwen38-27b:q4_k_m"
-    assert defaults["explanation_settings"] == {"enabled": True, "model": "qwen38-27b:q4_k_m"}
+    assert defaults["explanation_settings"] == {"enabled": True, "model": "qwen38-27b:q4_k_m", "provider": "auto", "apple_fm_endpoint": "http://127.0.0.1:1976"}
     assert defaults["explanation_endpoint"] == "http://127.0.0.1:11435"
 
 
@@ -154,7 +160,7 @@ def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_t
     response = client.post("/api/explain", json=body)
     assert response.status_code == 200
     result = response.json()
-    assert result == {"status": "ok", "mode": "agreement", "criterion_id": "summary", "model": DEFAULT_EXPLANATION_MODEL, "advisory_only": True,
+    assert result == {"status": "ok", "mode": "agreement", "criterion_id": "summary", "model": DEFAULT_EXPLANATION_MODEL, "provider": "ollama", "advisory_only": True,
                       "verdict": verdict, "explanation": "Review this criterion's evidence.", "evidence": ["A flood disrupts availability."]}
     assert "PRIVATE_THINKING_SENTINEL" not in response.text
     assert body == before
@@ -227,7 +233,7 @@ def test_disagreement_returns_only_existing_best_fit_without_changing_four_score
     response = client.post("/api/explain", json=body)
     result = response.json()
     expected_level = next((level for level in body["rubric"]["criteria"][0]["levels"] if level["id"] == best_fit_id), None)
-    assert result == {"status": "ok", "criterion_id": "summary", "model": DEFAULT_EXPLANATION_MODEL, "advisory_only": True,
+    assert result == {"status": "ok", "criterion_id": "summary", "model": DEFAULT_EXPLANATION_MODEL, "provider": "ollama", "advisory_only": True,
                       "mode": "disagreement", "verdict": "best_fit" if expected_level else "uncertain",
                       "best_fit_level": {"level_id": expected_level["id"], "label": expected_level["label"], "points": expected_level["points"]} if expected_level else None,
                       "explanation": "The evidence should be assessed against the stated mechanism requirement.",

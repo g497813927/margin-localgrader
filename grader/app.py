@@ -31,7 +31,9 @@ from starlette.concurrency import run_in_threadpool
 from .defaults import DEFAULT_GRADING_GUIDANCE, DEFAULT_RUBRIC
 from .extract import extract_document
 from . import providers
-from .schemas import CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
+from .schemas import AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
+from . import autograde
+from . import code_projects
 from . import explanations
 from . import vision
 from .visual_inputs import VisualInputError, prepare_visual
@@ -57,6 +59,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 app.add_middleware(BodySizeLimitMiddleware)
 STATIC = Path(__file__).parent / "static"
 MODEL_LOCK = threading.Lock()
+AUTOGRADE_LOCK = threading.Lock()
 MAX_UPLOAD = 15 * 1024 * 1024
 app.include_router(make_router(MODEL_LOCK))
 
@@ -134,10 +137,52 @@ def health():
     return {"ok": True, "mode": "local-only", "document_storage": "none", "harness": HARNESS_VERSION}
 
 
+@app.get("/api/autograde/runtimes")
+def autograde_runtimes():
+    try:
+        return autograde.get_runtimes()
+    except Exception:
+        return {"available": False, "runtimes": [],
+                "message": "Could not inspect the local Docker runtimes. Check that Docker is running."}
+
+
+@app.post("/api/autograde/run")
+def autograde_run(request: AutogradeRequest):
+    if not AUTOGRADE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "Local tests are already running. Wait for them to finish.")
+    try:
+        return autograde.run_autograde(**request.model_dump())
+    except autograde.AutogradeError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        # Native process errors can contain source, tests, or environment data.
+        raise HTTPException(503, "Local tests could not complete. No grading scores were changed.") from None
+    finally:
+        AUTOGRADE_LOCK.release()
+
+
+@app.post("/api/code-project/extract")
+async def extract_code_project(file: UploadFile = File(...)):
+    try:
+        data = await file.read(MAX_UPLOAD + 1)
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "The project archive exceeds the 15 MiB upload limit.")
+        return await run_in_threadpool(code_projects.extract_project, file.filename or "project", data)
+    except HTTPException:
+        raise
+    except code_projects.ProjectError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        raise HTTPException(422, "Could not read this project archive safely. Use a ZIP or TAR archive of source files.") from None
+    finally:
+        await file.close()
+
+
 @app.get("/api/defaults")
 def defaults():
     return {"rubric": DEFAULT_RUBRIC, "grading_guidance": DEFAULT_GRADING_GUIDANCE,
             "explanation_settings": ExplanationSettings().model_dump(),
+            "apple_fm_supported": explanations.apple_fm.is_supported(),
             "explanation_endpoint": explanations.OLLAMA_ENDPOINT,
             "vision_settings": VisionSettings().model_dump(),
             "settings": Settings().model_dump(),
@@ -254,7 +299,9 @@ def compare(request: CompareRequest):
             if len(request.text) > settings.max_input_chars:
                 raise ValueError("Submission exceeds this model's character limit. No text was truncated.")
             grade_request = GradeRequest(rubric=request.rubric, settings=settings,
-                                         text=request.text, submission_name=request.submission_name,
+                                         text=request.text, submission_type=request.submission_type,
+                                         project_files=request.project_files,
+                                         submission_name=request.submission_name,
                                          assignment_details=request.assignment_details,
                                          grading_guidance=request.grading_guidance)
             result = score_response(grade_request, predict_rubric(grade_request))
@@ -290,6 +337,12 @@ def compare(request: CompareRequest):
                 "warnings": ["Comparing models can reveal disagreement; it does not eliminate bias or establish correctness. Review the evidence and choose the final grade yourself."]}
     finally:
         MODEL_LOCK.release()
+
+
+@app.post("/api/explanation/check")
+def check_explanation(request: ExplanationSettings):
+    # Settings-only, no submission and no inference. Does not start a server.
+    return explanations.apple_fm.status(request.apple_fm_endpoint)
 
 
 @app.post("/api/explain")

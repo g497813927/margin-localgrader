@@ -25,7 +25,7 @@ function setup() {
     fetch: (url, options) => new Promise(resolve => { pending = { url, options, resolve }; requests.push(pending); }),
     FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, crypto: webcrypto
   });
-  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling };\n})();');
+  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints };\n})();');
   vm.runInContext(code, context);
   const test = context.__test;
   test.state.rubric = { title: 'Synthetic rubric', instructions: '', criteria: [{ id: 'c', name: 'Reasoning', description: 'Explain the reasoning clearly.', levels: [{ id:'yes', label:'Demonstrated', description:'', points:9 }, {id:'no',label:'Not demonstrated',description:'',points:0}] }] };
@@ -39,6 +39,44 @@ function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  {
+    const {test,get}=setup();
+    test.state.appleFmSupported=false;
+    test.state.explanationSettings={enabled:true,provider:'apple_fm',model:'local:tag',apple_fm_endpoint:'http://127.0.0.1:1976'};
+    test.renderSettings();
+    assert.equal(get('apple-fm-fields').hidden,true);
+    assert.deepEqual(get('explanation-provider').children.map(option=>option.value),['auto','ollama']);
+    assert.equal(test.state.explanationSettings.provider,'auto','A Mac workspace stays usable on Windows/Linux');
+    assert.equal(get('ollama-explanation-field').hidden,false);
+    assert.equal(get('explanation-provider-summary').textContent,'Ollama · local only');
+  }
+  {
+    const {test,get,pending,requests}=setup();
+    test.state.appleFmSupported=true;
+    const legacy=test.workspaceSnapshot();
+    assert.equal(legacy.explanation_settings.provider,'auto');
+    assert.equal(legacy.explanation_settings.apple_fm_endpoint,'http://127.0.0.1:1976');
+    test.renderSettings();test.bindEvents();
+    get('explanation-provider').value='apple_fm';get('explanation-provider').listeners.get('change')();
+    assert.equal(test.state.explanationSettings.provider,'apple_fm');
+    assert.equal(get('ollama-explanation-field').hidden,true);
+    assert.equal(get('apple-fm-fields').hidden,false);
+    get('apple-fm-endpoint').value='http://127.0.0.1:1977';get('apple-fm-endpoint').listeners.get('input')();
+    const saved=test.workspaceSnapshot();
+    assert.equal(saved.explanation_settings.apple_fm_endpoint,'http://127.0.0.1:1977');
+    const checking=get('check-apple-fm').listeners.get('click')();
+    assert.equal(pending().url,'/api/explanation/check');
+    assert.deepEqual(Object.keys(JSON.parse(pending().options.body)).sort(),['apple_fm_endpoint','enabled','model','provider']);
+    respond(pending(),{ready:true,message:'Local Apple server is ready.'});await checking;
+    assert.equal(get('apple-fm-status').textContent,'Local Apple server is ready.');
+    assert.equal(requests.length,1,'Only an explicit status check connects; no auto-start or inference');
+    test.applyWorkspace(saved);assert.equal(test.state.explanationSettings.provider,'apple_fm');
+    get('explanation-provider').value='ollama';get('explanation-provider').listeners.get('change')();
+    assert.equal(get('apple-fm-fields').hidden,true);assert.equal(get('ollama-explanation-field').hidden,false);
+    for (const endpoint of ['http://0.0.0.0:1976','http://example.com:1976','http://127.0.0.1:1976/v1','http://user@127.0.0.1:1976','http://127.0.0.1:0']) {
+      assert.throws(()=>test.normalizeWorkspace({...saved,explanation_settings:{...saved.explanation_settings,apple_fm_endpoint:endpoint}}));
+    }
+  }
   {
     const {test,get}=setup();
     test.renderSettings();
@@ -758,5 +796,175 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     if(invalidPartial){assert.equal(test.state.vision.analysis,null);assert.match(get('vision-status').textContent,/invalid partial/);}
     else {assert.match(get('vision-status').textContent,/Partial reading: 1 of 2/);assert.match(get('vision-view-results').textContent,/Could not read this view/);assert.equal(get('vision-transcription').value,'Completed text');assert.equal(get('vision-reviewed').checked,false);}
   }
-  console.log('PASS: native PDF text and SQL preserved verbatim; separate embedded image selection and local crop drafts; partial-view failures explicit; persisted detail settings, stale-request cancellation, safe rendering and unchanged scores during recognition; existing upload/rubric/model/grading/explanation/privacy checks.');
+  // Source uploads preserve code and select static review without invoking vision.
+  {
+    const {test,get,pending,requests,windowEvents}=setup();test.bindEvents();
+    const source='    # Keep leading indentation\n    print("<script>literal</script>")\t\n\n';
+    const importing=test.extractFile({name:'snippet.py',size:source.length},'submission');
+    assert.equal(pending().url,'/api/extract');
+    assert.equal(pending().options.body.get('detect_visuals'),'false');
+    respond(pending(),{filename:'snippet.py',text:source,submission_type:'code',language:'Python',warnings:[]});await importing;
+    assert.equal(requests.length,1,'Code imports never trigger image preparation or model inference');
+    assert.equal(get('submission-text').value,source);
+    assert.equal(get('submission-code').checked,true);
+    assert.equal(get('submission-text').attributes.wrap,'off');
+    assert.match(get('grading-status').textContent,/Source code imported/);
+    const ordinary=test.extractFile({name:'essay.txt',size:5},'submission');
+    respond(pending(),{filename:'essay.txt',text:'Essay',warnings:[]});await ordinary;
+    assert.equal(get('submission-code').checked,false);
+    assert.equal(get('submission-text').attributes.wrap,'soft');
+    get('submission-code').checked=true;get('submission-code').listeners.get('change')();
+    test.clearSubmission();assert.equal(get('submission-code').checked,false);
+    get('submission-code').checked=true;get('submission-code').listeners.get('change')();
+    windowEvents.get('pagehide')();assert.equal(get('submission-code').checked,false);
+    assert.equal(get('submission-text').value,'');
+    const html=fs.readFileSync(require('node:path').join(__dirname,'../grader/static/index.html'),'utf8');
+    const accept=html.match(/id="submission-file"[^>]*accept="([^"]+)"/)[1].split(',');
+    for(const extension of ['.py','.java','.cpp','.js','.sql'])assert.ok(accept.includes(extension));
+    assert.ok(!accept.includes('.ipynb'));
+  }
+  // The code mode and original whitespace travel together to grading and explanations.
+  {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();
+    test.state.explanationSettings={enabled:true,model:'local-explainer'};
+    test.state.rubric.criteria[0].levels.splice(1,0,{id:'partial',label:'Partial',points:6,description:''});
+    const source='    return values[index];\n\t';
+    get('submission-text').value=source;
+    get('submission-code').checked=true;get('submission-code').listeners.get('change')();
+    const grading=test.grade(),sent=JSON.parse(pending().options.body);
+    assert.equal(sent.submission_type,'code');assert.equal(sent.text,source);
+    const entries=sent.models.map(settings=>({label:settings.model,ok:true,result:{...result,model:settings.model,provider:settings.provider,total:6,criteria:[{...result.criteria[0],level_id:'partial',level_label:'Partial',points:6,confidence:0.9}]}}));
+    respond(pending(),{results:entries,comparison:[{id:'c',disagrees:false,comparison_receipt:'code-receipt'}]});await grading;
+    assert.equal(requests.length,2);assert.equal(pending().url,'/api/explain');
+    const explanation=JSON.parse(pending().options.body);
+    assert.equal(explanation.submission_type,'code');assert.equal(explanation.text,source);
+    const revision=test.state.revision;
+    get('submission-code').checked=false;get('submission-code').listeners.get('change')();
+    assert.equal(test.state.revision,revision+1);assert.equal(test.state.result,null);assert.equal(test.state.comparison,null);
+    assert.equal(get('submission-text').value,source,'Changing review mode does not rewrite source');
+    respond(pending(),{status:'ok',mode:'agreement',verdict:'agree',criterion_id:'c',explanation:'Late code review',evidence:[],model:'local-explainer'});await tick();
+    assert.equal(test.state.explanationContext,null);assert.equal(get('results-content').children.length,0);
+    const ordinary=test.grade();assert.equal(JSON.parse(pending().options.body).submission_type,'text');
+    respond(pending(),{results:sent.models.map(()=>({ok:false,error:'Synthetic unavailable'})),comparison:[]});await ordinary;
+  }
+  // Docker tests are an explicit, separate local action; never a side effect of source import or Grade.
+  {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();
+    const html=fs.readFileSync(require('node:path').join(__dirname,'../grader/static/index.html'),'utf8');
+    assert.match(html,/<details id="autograde-panel"[^>]*hidden>/);
+    assert.doesNotMatch(html.match(/<details id="autograde-panel"[^>]*>/)[0],/\bopen\b/,'Optional code tests start collapsed');
+    get('autograde-panel').open=true;get('autograde-panel').listeners.get('toggle')();
+    assert.equal(requests.length,0,'A hidden, non-code pane cannot check Docker');
+    get('submission-code').checked=true;get('submission-code').listeners.get('change')();
+    assert.equal(requests.length,0,'Selecting code review does not launch Docker or fetch a catalog');
+    assert.equal(get('autograde-panel').hidden,false);
+    const checking=get('autograde-panel').listeners.get('toggle')();
+    assert.equal(pending().url,'/api/autograde/runtimes');
+    const runtime={id:'python',label:'Python',image:'python:3.12-slim',source_filename:'main.py',test_template:'assert student.add(1, 2) == 3\n',installed:true};
+    respond(pending(),{available:true,message:'Local Docker ready',runtimes:[runtime]});await checking;
+    assert.equal(get('autograde-runtime').value,'python');assert.equal(get('autograde-filename').value,'main.py');
+    assert.equal(get('autograde-tests').value,'','Metadata checks never overwrite instructor tests');
+    get('autograde-template').listeners.get('click')();assert.equal(get('autograde-tests').value,runtime.test_template);
+    const source='def add(a, b):\n    return a + b\n\n';
+    get('submission-text').value=source;get('submission-text').listeners.get('input')();get('autograde-timeout').value='15';
+    test.state.result=result;test.state.comparison={results:[{ok:true,label:'A',result}],comparison:[]};test.state.overrides={c:{points:8,note:'Existing review'}};
+    const before=JSON.stringify({result:test.state.result,comparison:test.state.comparison,overrides:test.state.overrides,revision:test.state.revision});
+    const running=get('autograde-run').listeners.get('click')();
+    assert.equal(pending().url,'/api/autograde/run');
+    assert.deepEqual(JSON.parse(pending().options.body),{runtime_id:'python',source_filename:'main.py',source_code:source,test_code:runtime.test_template,timeout_seconds:15});
+    assert.equal(get('autograde-run').disabled,true);
+    await test.runAutograde();assert.equal(requests.length,2,'A duplicate click cannot start another test run');
+    respond(pending(),{status:'passed',exit_code:0,stdout:'<img src=x onerror=alert(1)>\nOK',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(get('autograde-result').hidden,false);assert.equal(get('autograde-stdout').textContent,'<img src=x onerror=alert(1)>\nOK');assert.equal(get('autograde-stdout').children.length,0,'Program output is rendered as inert text');
+    assert.equal(JSON.stringify({result:test.state.result,comparison:test.state.comparison,overrides:test.state.overrides,revision:test.state.revision}),before,'Docker results cannot alter model or instructor scores');
+    assert.ok(!('autograde' in test.exportResult()),'Runtime evidence does not silently alter grade exports');
+    get('autograde-filename').value='student-specific.py';test.clearSubmission();assert.equal(get('autograde-filename').value,runtime.source_filename,'Next student clears the prior source filename');assert.equal(test.state.autograde.result,null);assert.equal(get('autograde-result').hidden,true);assert.equal(get('autograde-stdout').textContent,'');assert.equal(get('autograde-tests').value,runtime.test_template,'Instructor tests remain for the next student');
+  }
+  for(const action of ['source','tests','filename','timeout','mode','next','pagehide']) {
+    const {test,get,pending,windowEvents}=setup();test.bindEvents();
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',installed:true}];
+    get('autograde-runtime').value='python';get('autograde-filename').value='main.py';get('autograde-timeout').value='1';get('autograde-tests').value='assert True';get('submission-text').value='print(1)';get('submission-code').checked=true;
+    const running=test.runAutograde(),request=pending();
+    if(action==='source')get('submission-text').listeners.get('input')();
+    if(['tests','filename','timeout'].includes(action))get('autograde-'+action).listeners.get('input')();
+    if(action==='mode'){get('submission-code').checked=false;get('submission-code').listeners.get('change')();}
+    if(action==='next')test.clearSubmission();
+    if(action==='pagehide')windowEvents.get('pagehide')();
+    assert.equal(request.options.signal.aborted,true,action+' aborts waiting for the old result');
+    respond(request,{status:'passed',exit_code:0,stdout:'Late old student result',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(test.state.autograde.result,null);assert.equal(get('autograde-result').hidden,true);assert.equal(get('autograde-stdout').textContent,'');
+    if(action==='pagehide')assert.equal(get('autograde-tests').value,'','History navigation must not restore tests or output');
+  }
+  for(const variant of ['unavailable','missing-image','bad-filename','bad-timeout','empty-tests','malformed-response','truncated-timeout']) {
+    const {test,get,pending,requests}=setup();test.bindEvents();
+    test.state.autograde.available=variant!=='unavailable';test.state.autograde.runtimes=[{id:'python',label:'Python',installed:variant!=='missing-image'}];
+    get('autograde-runtime').value='python';get('autograde-filename').value=variant==='bad-filename'?'../secret.py':'main.py';get('autograde-timeout').value=variant==='bad-timeout'?'31':'1';get('autograde-tests').value=variant==='empty-tests'?'':'assert True';get('submission-text').value='print(1)';get('submission-code').checked=true;
+    const running=test.runAutograde();
+    if(!['malformed-response','truncated-timeout'].includes(variant)){await running;assert.equal(requests.length,0,variant+' is rejected before sending source');assert.ok(get('autograde-status').textContent);continue;}
+    respond(pending(),{status:'timeout',exit_code:null,stdout:'bounded output',stderr:'',timed_out:true,truncated:true,advisory_only:variant==='truncated-timeout'});await running;
+    if(variant==='malformed-response'){assert.equal(test.state.autograde.result,null);assert.match(get('autograde-status').textContent,/invalid test result/);}
+    else{assert.match(get('autograde-result-title').textContent,/time limit/);assert.match(get('autograde-result-detail').textContent,/truncated/);assert.match(get('autograde-result-detail').textContent,/scores are unchanged/);}
+  }
+  {
+    const {test,get,pending,windowEvents}=setup();test.bindEvents();
+    const checking=test.refreshAutogradeRuntimes();windowEvents.get('pagehide')();
+    assert.equal(pending().options.signal.aborted,true);
+    respond(pending(),{available:true,message:'Late ready',runtimes:[]});await checking;
+    assert.equal(test.state.autograde.available,false,'A late catalog must not repopulate a closed page');
+  }
+  // Document review and Code project have distinct import and execution paths.
+  {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();
+    const files=[{path:'src/main.py',text:'def add(a, b):\n    return a + b\n'},{path:'src/__init__.py',text:''},{path:'README.md',text:'<script>literal project text</script>'}];
+    const canonical='Synthetic canonical project source\n'+files.map(f=>f.path+'\n'+f.text).join('\n');
+    get('submission-text').value='Old document';get('mode-project').listeners.get('click')();
+    assert.equal(test.state.submissionMode,'project');assert.equal(get('document-input').hidden,true);assert.equal(get('project-input').hidden,false);assert.equal(get('submission-text').value,'');assert.equal(get('submission-code').checked,true);assert.equal(requests.length,0);
+    const uploading=test.extractProject({name:'project.tar.gz',size:100});
+    assert.equal(pending().url,'/api/code-project/extract');assert.equal(pending().options.body.get('file').name,'project.tar.gz');
+    assert.equal(get('grade-button').disabled,true);
+    respond(pending(),{files,source_text:canonical,warnings:['<img> is plain text'],file_count:3});await uploading;
+    assert.equal(requests.length,1,'Archive import does not start Docker, models, or install dependencies');
+    assert.deepEqual(JSON.parse(JSON.stringify(test.state.project.files)),files);assert.equal(get('submission-text').value,canonical);assert.equal(get('submission-text').readOnly,true);assert.equal(get('project-browser').hidden,false);
+    assert.equal(get('project-preview-text').textContent,files[0].text);get('project-tree').children[2].click();assert.equal(get('project-preview-text').textContent,files[2].text);assert.equal(get('project-preview-text').children.length,0);
+    assert.match(get('project-warnings').textContent,/<img>/);assert.equal(get('autograde-filename').hidden,true);
+    const checking=test.refreshAutogradeRuntimes();
+    const runtime={id:'python',label:'Python',image:'python:3.12-slim',source_filename:'submission.py',extensions:['.py'],test_template:'single template',project_test_template:'project template',installed:true};
+    respond(pending(),{available:true,message:'Local Docker ready',runtimes:[runtime]});await checking;
+    assert.deepEqual(get('autograde-entrypoint').children.map(o=>o.value),['src/main.py','src/__init__.py']);assert.equal(get('autograde-entrypoint').value,'src/main.py');
+    get('autograde-template').click();assert.equal(get('autograde-tests').value,'project template');get('autograde-timeout').value='15';
+    test.state.result=result;test.state.comparison={results:[{ok:true,label:'A',result}],comparison:[]};test.state.overrides={c:{points:7,note:'Keep this score'}};
+    const before=JSON.stringify({result:test.state.result,comparison:test.state.comparison,overrides:test.state.overrides});
+    const running=test.runAutograde();const payload=JSON.parse(pending().options.body);
+    assert.deepEqual(payload.project_files,files);assert.equal(payload.source_filename,'src/main.py');assert.equal(payload.source_code,files[0].text);
+    respond(pending(),{status:'passed',exit_code:0,stdout:'passed',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(JSON.stringify({result:test.state.result,comparison:test.state.comparison,overrides:test.state.overrides}),before,'Project tests preserve prior grading decisions');
+    const grading=test.grade(),gradePayload=JSON.parse(pending().options.body);assert.equal(pending().url,'/api/compare');assert.equal(gradePayload.text,canonical);assert.equal(gradePayload.submission_type,'code');assert.deepEqual(gradePayload.project_files,files);
+    respond(pending(),{results:gradePayload.models.map(model=>({label:model.model,ok:true,result})),comparison:[]});await grading;
+    assert.ok(!('project_files' in test.workspaceSnapshot()),'Project source never enters saved model configuration');
+    get('mode-document').click();assert.equal(test.state.project.files.length,0);assert.equal(get('project-browser').hidden,true);assert.equal(get('project-preview-text').textContent,'');assert.equal(get('submission-text').value,'');assert.equal(get('submission-code').checked,false);assert.equal(get('document-input').hidden,false);assert.equal(test.state.result,null);
+    assert.equal(get('autograde-tests').value,'project template','Instructor tests stay on the page until reset or navigation');
+    const count=requests.length;await test.extractProject({name:'wrong-workflow.zip',size:100});assert.equal(requests.length,count);
+  }
+  for(const action of ['mode','next','pagehide','replace']) {
+    const {test,get,pending,requests,windowEvents}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    const uploading=test.extractProject({name:'old.zip',size:100}),old=pending();let newer;
+    if(action==='mode')test.selectSubmissionMode('document');
+    if(action==='next')test.clearSubmission();
+    if(action==='pagehide')windowEvents.get('pagehide')();
+    if(action==='replace')newer=test.extractProject({name:'new.zip',size:100});
+    assert.equal(old.options.signal.aborted,true,action+' cancels old archive response');
+    respond(old,{files:[{path:'old.py',text:'old source'}],source_text:'old canonical',warnings:[]});await uploading;
+    assert.equal(test.state.project.files.length,0);assert.equal(get('submission-text').value,'');assert.equal(get('project-preview-text').textContent,'');
+    if(action==='replace'){assert.equal(test.state.project.loading,true,'Old completion cannot reset a new import');respond(pending(),{files:[{path:'new.py',text:'new source'}],source_text:'new canonical',warnings:[]});await newer;assert.equal(test.state.project.filename,'new.zip');assert.equal(requests.length,2);}
+  }
+  {
+    const {test,get,pending,requests}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    for(const file of [{name:'app.exe',size:2},{name:'oversized.zip',size:16*1024*1024}])await test.extractProject(file);
+    assert.equal(requests.length,0);
+    get('project-file').files=[{name:'a.zip',size:2},{name:'b.zip',size:2}];get('project-file').listeners.get('change')();assert.equal(requests.length,0);assert.match(get('project-status').textContent,/one project/);
+    const uploading=test.extractProject({name:'bad.zip',size:2});respond(pending(),{files:[{path:'app.py',text:'x'}],warnings:[]});await uploading;
+    assert.equal(test.state.project.files.length,0);assert.match(get('project-status').textContent,/invalid code project/);
+    await test.grade();assert.equal(requests.length,1,'An empty project cannot be sent to grading');
+  }
+  console.log('PASS: separate document/project workflows, archive previews and canonical project grading; explicit local Docker tests, unchanged grades, inert output, and stale-result cancellation; native PDF text and SQL preserved verbatim; separate embedded image selection and local crop drafts; partial-view failures explicit; persisted detail settings, stale-request cancellation, safe rendering and unchanged scores during recognition; existing upload/rubric/model/grading/explanation/privacy checks.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

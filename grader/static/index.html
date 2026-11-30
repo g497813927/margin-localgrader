@@ -59,10 +59,16 @@
     </details>
 
     <details id="explanation-settings" class="settings-panel">
-      <summary><span class="settings-title">Local explanation review <span class="muted">Ollama · local only</span></span><span class="settings-action">Configure <span aria-hidden="true">⌄</span></span></summary>
+      <summary><span class="settings-title">Local explanation review <span id="explanation-provider-summary" class="muted">Local only</span></span><span class="settings-action">Configure <span aria-hidden="true">⌄</span></span></summary>
       <div class="settings-content">
         <div class="field"><label class="explanation-toggle" for="explanation-enabled"><input id="explanation-enabled" type="checkbox" checked> Review disagreements and unanimous deductions</label><p class="field-help">Runs after grading when at least two enabled models all return assigned levels and either disagree or agree below full credit. The local model explains a shared deduction or suggests the best-fit existing rubric level for a disagreement. This advice never changes model or instructor scores.</p></div>
-        <div class="field"><label for="explanation-model">Installed Ollama model</label><input id="explanation-model" type="text" value="qwen38-27b:q4_k_m" placeholder="qwen38-27b:q4_k_m" spellcheck="false"><p class="field-help">Uses the dedicated local Ollama service at http://127.0.0.1:11435. No downloads or remote fallback. Explanations can take longer than grading and appear as they finish. <a href="/setup#ollama" target="_blank" rel="noopener">Local explanation setup</a>.</p></div>
+        <div class="field"><label for="explanation-provider">Explanation provider</label><select id="explanation-provider"><option value="auto">Automatic · local Ollama</option><option value="ollama">Local Ollama</option></select><p id="explanation-provider-help" class="field-help">Explanations use the selected local provider.</p></div>
+        <div id="apple-fm-fields" hidden>
+          <div class="field"><label for="apple-fm-endpoint">Existing Apple fm server</label><input id="apple-fm-endpoint" type="url" value="http://127.0.0.1:1976" spellcheck="false"><p class="field-help">Start <code>fm serve --host 127.0.0.1</code> in Terminal. If you already started it with <code>--host 0.0.0.0</code>, use the same loopback address here. Margin uses only <code>system</code> and does not start or stop your server. <a href="/setup#apple-fm" target="_blank" rel="noopener">Apple fm setup and license</a>.</p></div>
+          <button id="check-apple-fm" class="small-button" type="button">Check Apple fm</button>
+          <p id="apple-fm-status" class="inline-status" role="status" aria-live="polite"></p>
+        </div>
+        <div id="ollama-explanation-field" class="field"><label for="explanation-model">Installed Ollama model</label><input id="explanation-model" type="text" value="qwen38-27b:q4_k_m" placeholder="qwen38-27b:q4_k_m" spellcheck="false"><p class="field-help">Uses the dedicated local Ollama service at http://127.0.0.1:11435. No downloads or remote fallback. Explanations can take longer than grading and appear as they finish. <a href="/setup#ollama" target="_blank" rel="noopener">Local explanation setup</a>.</p></div>
       </div>
     </details>
 
@@ -92,8 +98,10 @@
 
       <section class="panel submission-panel" aria-labelledby="submission-heading">
         <div class="panel-header"><div><p class="step-label">02 / READ</p><h2 id="submission-heading">The submission</h2></div><span class="text-only-label">LOCAL INPUT</span></div>
-        <p class="panel-description">Paste the work or upload a submission. Document text and detected visuals appear together for review.</p>
-        <label id="submission-drop" class="upload-zone" for="submission-file"><span class="upload-icon" aria-hidden="true">↥</span><span><strong>Choose a submission <span>or drop it here</span></strong><small>TXT, PDF, Word (.docx), PNG, JPEG, or WebP · up to 15 MB</small></span><input id="submission-file" type="file" accept=".txt,.pdf,.docx,.png,.jpg,.jpeg,.webp" class="file-input"></label>
+        <div class="submission-modes" role="group" aria-label="Submission workflow"><button id="mode-document" type="button" class="mode-button" aria-pressed="true">Document review</button><button id="mode-project" type="button" class="mode-button" aria-pressed="false">Code project</button></div>
+        <p id="submission-mode-help" class="panel-description">Paste text or upload a document. Review its text and detected visuals before grading.</p>
+        <div id="document-input">
+        <label id="submission-drop" class="upload-zone" for="submission-file"><span class="upload-icon" aria-hidden="true">↥</span><span><strong>Choose a submission <span>or drop it here</span></strong><small>Text, source code, PDF, Word, or images · up to 15 MB</small></span><input id="submission-file" type="file" accept=".txt,.pdf,.docx,.png,.jpg,.jpeg,.webp,.py,.java,.c,.h,.cpp,.cc,.cxx,.hpp,.cs,.js,.jsx,.ts,.tsx,.go,.rs,.swift,.kt,.kts,.rb,.php,.sql,.sh,.bash,.ps1,.r,.scala,.html,.css,.json,.yaml,.yml,.xml,.md" class="file-input"></label>
         <details id="vision-panel" class="vision-panel">
           <summary>Images and diagrams <span class="optional">local · review before grading</span></summary>
           <div class="vision-content">
@@ -122,11 +130,32 @@
             <p id="vision-status" class="inline-status" role="status" aria-live="polite"></p>
           </div>
         </details>
+        </div>
+        <div id="project-input" hidden>
+          <label id="project-drop" class="upload-zone" for="project-file"><span class="upload-icon" aria-hidden="true">↥</span><span><strong>Choose a code project <span>or drop it here</span></strong><small>ZIP, TAR, TAR.GZ, or TGZ · up to 15 MB</small></span><input id="project-file" type="file" accept=".zip,.tar,.tar.gz,.tgz" class="file-input"></label>
+          <p class="field-help">Imports readable project files locally. Uploading does not execute code or install dependencies. Review included files, then choose model review, instructor tests, or both.</p>
+          <p id="project-status" class="inline-status" role="status" aria-live="polite"></p>
+          <div id="project-warnings" class="notice" role="status" hidden></div>
+          <div id="project-browser" class="project-browser" hidden><p id="project-summary" class="field-help"></p><div class="project-browser-grid"><div><h3>Project files</h3><div id="project-tree" class="project-tree" role="group" aria-label="Included project files"></div></div><div class="project-preview"><h3 id="project-preview-name">File preview</h3><pre id="project-preview-text" tabindex="0" aria-labelledby="project-preview-name"></pre></div></div></div>
+        </div>
         <div class="submission-meta"><label for="submission-name">Submission name <span class="optional">optional</span></label><input id="submission-name" type="text" placeholder="e.g. Essay — draft 01" maxlength="250"></div>
-        <div class="text-editor-header"><label for="submission-text">Text to grade</label><span class="editor-actions"><button id="clear-submission" class="text-button" type="button" title="Clear this submission and its grade while keeping your rubric, assignment details, and instructor guidance">Next student</button></span></div>
+        <div class="text-editor-header"><label id="submission-text-label" for="submission-text">Text to grade</label><span class="editor-actions"><button id="clear-submission" class="text-button" type="button" title="Clear this submission and its grade while keeping your rubric, assignment details, and instructor guidance">Next student</button></span></div>
+        <div id="document-code-mode" class="code-review-option"><label class="vision-review-check" for="submission-code"><input id="submission-code" type="checkbox" aria-describedby="submission-code-help"> Review as source code</label><p id="submission-code-help" class="field-help">Model grading reviews code without running it. For static review of several files, paste their contents together with filename labels. Optional Docker tests below run only when you choose Run local tests.</p></div>
         <textarea id="submission-text" class="submission-text" spellcheck="false" placeholder="Paste your submission here…&#10;&#10;Imported text appears here, ready for you to check and edit before grading."></textarea>
         <div class="text-editor-footer"><span id="word-count">0 words</span><span id="char-count">0 / 24,000 characters</span></div>
         <div id="extraction-warnings" class="notice" role="status" hidden></div>
+        <details id="autograde-panel" class="autograde-panel" hidden>
+          <summary>Local code tests <span class="optional">optional · instructor-configured</span></summary>
+          <div class="autograde-content">
+            <p class="field-help">Run the source file or imported project with your own test script in a local Docker container. Tests have no network access and stop at the time limit. Results are separate evidence for your review; they never assign points or change model or instructor scores. <a href="/setup#autograde" target="_blank" rel="noopener">Set up runtimes</a>.</p>
+            <div class="field"><label for="autograde-runtime">Local runtime</label><select id="autograde-runtime"><option value="">Check available runtimes first</option></select><button id="autograde-refresh" class="small-button" type="button">Refresh runtimes</button><p id="autograde-runtime-status" class="field-help" role="status" aria-live="polite"></p></div>
+            <div class="autograde-fields"><div class="field"><label id="autograde-source-label" for="autograde-filename">Source filename</label><input id="autograde-filename" type="text" maxlength="100" placeholder="main.py" spellcheck="false"><select id="autograde-entrypoint" aria-label="Project entrypoint" hidden></select><p id="autograde-source-help" class="field-help">One filename, without folders. Match the runtime and the class name for Java.</p></div><div class="field"><label for="autograde-timeout">Time limit (seconds)</label><input id="autograde-timeout" type="number" min="1" max="30" step="1" value="15"></div></div>
+            <div class="field"><label for="autograde-tests">Instructor test script</label><textarea id="autograde-tests" class="source-code" rows="7" maxlength="100000" wrap="off" spellcheck="false" placeholder="Choose a runtime, then write or adapt its example tests for your assignment."></textarea><button id="autograde-template" class="small-button" type="button">Use runtime test template</button><p class="field-help">You control these assertions and the section they assess. Review the template before running; it is only an example. Tests stay on this page for the next student and are not saved.</p></div>
+            <button id="autograde-run" class="button button-secondary" type="button" disabled>Run local tests</button>
+            <p id="autograde-status" class="inline-status" role="status" aria-live="polite"></p>
+            <div id="autograde-result" class="autograde-result" hidden><h3 id="autograde-result-title"></h3><p id="autograde-result-detail" class="field-help"></p><h4 id="autograde-stdout-heading">Standard output</h4><pre id="autograde-stdout" tabindex="0" aria-labelledby="autograde-stdout-heading"></pre><h4 id="autograde-stderr-heading">Standard error</h4><pre id="autograde-stderr" tabindex="0" aria-labelledby="autograde-stderr-heading"></pre><p class="field-help">Program output is untrusted text. An exit code of zero only means this test script finished successfully; it does not prove the whole submission is correct.</p></div>
+          </div>
+        </details>
         <div class="grading-footer"><p><span aria-hidden="true">✧</span> <span id="grading-model-count">Selected local models. One submission.</span><br><span class="muted">Compare decisions, then confirm your own scores.</span></p><button id="grade-button" class="button button-primary" type="button"><span id="grade-button-label">Grade with selected models</span><span id="grade-button-icon" aria-hidden="true">→</span></button></div>
         <p id="grading-status" class="inline-status" role="status" aria-live="polite"></p>
       </section>

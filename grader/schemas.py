@@ -1,9 +1,21 @@
-from typing import Literal
+from typing import Annotated, Literal
 import re
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, StringConstraints, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .defaults import DEFAULT_EXPLANATION_MODEL
+
+
+def _nonblank_submission(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Add nonblank submission text before grading.")
+    return value
+
+
+SubmissionText = Annotated[
+    str, StringConstraints(strip_whitespace=False, min_length=1, max_length=200000),
+    AfterValidator(_nonblank_submission),
+]
 
 
 class StrictModel(BaseModel):
@@ -80,19 +92,50 @@ class ProbeRequest(StrictModel):
     settings: Settings
 
 
+class ProjectFile(StrictModel):
+    path: str = Field(min_length=1, max_length=240)
+    text: Annotated[str, StringConstraints(strip_whitespace=False, max_length=200000)]
+
+
+def _matching_project_source(request):
+    if request.project_files is not None:
+        from .code_projects import render_project, validate_project_files
+        files = validate_project_files([file.model_dump() for file in request.project_files])
+        if request.submission_type != "code" or request.text != render_project(files):
+            raise ValueError("Project review must use the complete imported source preview in code mode. Import the project again if its source changed.")
+    return request
+
+
+class AutogradeRequest(StrictModel):
+    runtime_id: str = Field(min_length=1, max_length=40)
+    source_filename: str = Field(min_length=1, max_length=240)
+    source_code: SubmissionText
+    test_code: SubmissionText
+    timeout_seconds: int = Field(default=15, ge=1, le=30, strict=True)
+    project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
+
+
 class GradeRequest(StrictModel):
     rubric: Rubric
     settings: Settings
-    text: str = Field(min_length=1, max_length=200000)
+    text: SubmissionText
+    submission_type: Literal["text", "code"] = "text"
+    project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
     submission_name: str = Field(default="Untitled submission", max_length=250)
     assignment_details: str = Field(default="", max_length=20000)
     grading_guidance: str = Field(default="", max_length=12000)
+
+    @model_validator(mode="after")
+    def matching_project_source(self):
+        return _matching_project_source(self)
 
 
 class CompareRequest(StrictModel):
     rubric: Rubric
     models: list[Settings] = Field(min_length=1, max_length=8)
-    text: str = Field(min_length=1, max_length=200000)
+    text: SubmissionText
+    submission_type: Literal["text", "code"] = "text"
+    project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
     submission_name: str = Field(default="Untitled submission", max_length=250)
     assignment_details: str = Field(default="", max_length=20000)
     grading_guidance: str = Field(default="", max_length=12000)
@@ -105,12 +148,20 @@ class CompareRequest(StrictModel):
             if identity in seen:
                 raise ValueError("Choose different local models for the comparison.")
             seen.add(identity)
-        return self
+        return _matching_project_source(self)
 
 
 class ExplanationSettings(StrictModel):
     enabled: bool = True
+    provider: Literal["auto", "ollama", "apple_fm"] = "auto"
     model: str = Field(default=DEFAULT_EXPLANATION_MODEL, min_length=1, max_length=200)
+    apple_fm_endpoint: str = Field(default="http://127.0.0.1:1976", max_length=500)
+
+    @field_validator("apple_fm_endpoint")
+    @classmethod
+    def local_fm_endpoint(cls, value):
+        from .apple_fm import validate_endpoint
+        return validate_endpoint(value)
 
     @field_validator("model")
     @classmethod
@@ -161,7 +212,8 @@ class ExplanationDecision(StrictModel):
 
 class ExplanationRequest(StrictModel):
     rubric: Rubric
-    text: str = Field(min_length=1, max_length=200000)
+    text: SubmissionText
+    submission_type: Literal["text", "code"] = "text"
     assignment_details: str = Field(default="", max_length=20000)
     grading_guidance: str = Field(default="", max_length=12000)
     criterion_id: str = Field(min_length=1, max_length=64)

@@ -23,7 +23,7 @@ import uuid
 import httpx
 
 from run_explanation_candidate import CANDIDATES, ROOT, verify_model
-from run_ollama import PORT, TESTED_VERSION, copy_model_file
+from run_ollama import PORT, REVIEWED_VERSIONS, TESTED_VERSION, copy_model_file
 
 ENDPOINT = f"http://127.0.0.1:{PORT}"
 CACHE = ROOT / "models/ollama-explanations"
@@ -155,7 +155,7 @@ def model_manifest(name, spec, api_digest):
         raise ImportError("The model name has missing or ambiguous project manifests; nothing was overwritten.")
     path = paths[0]
     no_links(path.parent)
-    # Ollama 0.40.3 uses a v2 manifest symlink into its content-addressed store.
+    # Reviewed Ollama releases use a v2 manifest symlink into its content-addressed store.
     if path.is_symlink():
         target = path.resolve(strict=True)
         if target.parent != CACHE / "blobs" or not re.fullmatch(r"sha256-[a-f0-9]{64}", target.name):
@@ -189,7 +189,7 @@ def model_manifest(name, spec, api_digest):
         raise ImportError("An existing model manifest differs from this pinned import; it was left untouched.") from None
 
 
-def validate_import(client, name, spec):
+def validate_import(client, name, spec, runtime_version=TESTED_VERSION):
     model = tags(client).get(name)
     if model is None:
         raise ImportError("The imported model is missing from the dedicated daemon.")
@@ -204,7 +204,7 @@ def validate_import(client, name, spec):
             or not re.fullmatch(r"\s*num_ctx\s+16384\s*", parameters)
             or details.get("quantization_level", "").lower() != QUANTIZATION_LEVELS.get(name, name.split(":")[1])):
         raise ImportError("The imported model metadata differs from the required local configuration.")
-    return {"model": name, "endpoint": ENDPOINT, "version": TESTED_VERSION,
+    return {"model": name, "endpoint": ENDPOINT, "version": runtime_version,
             "parameters": {"num_ctx": CONTEXT}, "details": details,
             "capabilities": shown["capabilities"], "sha256": spec["sha256"]}
 
@@ -239,15 +239,16 @@ def import_candidate(candidate, *, client=None):
         client = httpx.Client(trust_env=False, follow_redirects=False,
                               timeout=httpx.Timeout(120, connect=5))
     try:
-        if metadata(client, "GET", "/api/version").get("version") != TESTED_VERSION:
-            raise ImportError("The dedicated endpoint must run the verified Ollama 0.40.3 version.")
+        runtime_version = metadata(client, "GET", "/api/version").get("version")
+        if runtime_version not in REVIEWED_VERSIONS:
+            raise ImportError("The dedicated endpoint must run a reviewed Ollama version (0.40.3, 0.40.5, or 0.40.19).")
         cloud = metadata(client, "GET", "/api/status").get("cloud", {})
         if cloud.get("disabled") is not True or cloud.get("source") not in ("env", "both"):
             raise ImportError("The dedicated daemon must explicitly use OLLAMA_NO_CLOUD=1.")
         verify_daemon_cache(client)
         with import_lock():
             if name in tags(client):
-                return validate_import(client, name, spec)
+                return validate_import(client, name, spec, runtime_version)
             if manifest_exists(name):
                 raise ImportError("An unrecognized local model manifest exists; it was left untouched.")
             blob = CACHE / "blobs" / ("sha256-" + spec["sha256"])
@@ -272,7 +273,7 @@ def import_candidate(candidate, *, client=None):
             })
             if created.get("status") != "success":
                 raise ImportError("Ollama did not confirm the import. No generation was attempted.")
-            return validate_import(client, name, spec)
+            return validate_import(client, name, spec, runtime_version)
     finally:
         if own_client:
             client.close()

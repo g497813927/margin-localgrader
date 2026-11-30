@@ -2,6 +2,8 @@
 import json
 import math
 
+from .code_review import CODE_REVIEW_GUIDANCE
+
 HARNESS_VERSION = "rubric-v2"
 
 
@@ -15,6 +17,8 @@ def build_context_questions(request, *, ordinal=False, direct=False, references=
     # Guidance is instructor context, never submission evidence or a point rule.
     if request.grading_guidance:
         instructor_context["grading_guidance"] = request.grading_guidance
+    if request.submission_type == "code":
+        instructor_context["code_review_guidance"] = CODE_REVIEW_GUIDANCE
     state = json.dumps({
         "instructor_context": instructor_context,
         "submission_text": request.text,
