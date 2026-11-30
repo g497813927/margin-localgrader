@@ -16,6 +16,8 @@ from xml.etree import ElementTree as ET
 
 from pypdf import PdfReader, apply_configuration
 
+from .code_review import SOURCE_LANGUAGES
+
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_TEXT_CHARS = 200_000
 MAX_PDF_PAGES = 300
@@ -55,10 +57,11 @@ def extract_document(filename: str, data: bytes) -> dict:
         raise ValueError("The uploaded file is empty.")
     if extension == ".doc":
         raise ValueError("Legacy .doc files are not supported. Open the file in Word or LibreOffice and save it as .docx or .txt.")
-    if extension not in {".txt", ".pdf", ".docx"}:
-        raise ValueError("Use a .txt, .pdf, or .docx file. Images and other file types are not supported.")
+    is_code = extension in SOURCE_LANGUAGES
+    if extension not in {".txt", ".pdf", ".docx"} and not is_code:
+        raise ValueError("Use a .txt, .pdf, or .docx file, or a supported plain-text source file such as .py, .java, .cpp, or .js. Executables, archives, and notebooks are not supported.")
 
-    if extension == ".txt":
+    if extension == ".txt" or is_code:
         result = _extract_txt(data)
     elif extension == ".pdf":
         # Context-local limits also bound compressed text streams before the
@@ -79,10 +82,14 @@ def extract_document(filename: str, data: bytes) -> dict:
     else:
         result = _extract_docx(data)
 
-    result["text"] = _clean_text(result["text"])
+    if is_code:
+        result.update(submission_type="code", language=SOURCE_LANGUAGES[extension])
+        result["warnings"].append("Source code loaded for static rubric review. Importing does not execute or test it; optional local tests run separately.")
+    else:
+        result["text"] = _clean_text(result["text"])
     if len(result["text"]) > MAX_TEXT_CHARS:
         raise ValueError(f"Extracted text exceeds the {MAX_TEXT_CHARS:,}-character limit. Split the document into smaller files.")
-    if not result["text"]:
+    if not result["text"].strip():
         result["warnings"].append("No extractable text was found. Image-only or scanned content is ignored; paste the text or provide a text-based document.")
     result["filename"] = safe_name
     return result

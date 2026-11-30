@@ -123,6 +123,7 @@ def score_response(request: GradeRequest, response: dict):
         "harness": response.get("harness", "legacy-choice-v1"),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "rubric": request.rubric.model_dump(), "submission_name": request.submission_name,
+        "submission_type": request.submission_type,
         "assignment_details": request.assignment_details,
         "grading_guidance": request.grading_guidance,
         "submission_sha256": hashlib.sha256(request.text.encode("utf-8")).hexdigest(),

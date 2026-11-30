@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - "requirements*.txt"
+      - "runtimes/**"
       - ".github/dependabot.yml"
       - ".github/workflows/dependency-audit.yml"
   pull_request:
     paths:
       - "requirements*.txt"
+      - "runtimes/**"
       - ".github/dependabot.yml"
       - ".github/workflows/dependency-audit.yml"
   schedule:
@@ -42,3 +44,11 @@ jobs:
         run: python -m pip_audit --strict -r requirements-laya.txt
       - name: Audit maintenance tooling
         run: python -m pip_audit --strict -r requirements-audit.txt
+      - name: Audit optional Python linter
+        run: python -m pip_audit --strict -r runtimes/lint-python/requirements.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+          package-manager-cache: false
+      - name: Audit optional JavaScript linter
+        run: npm --prefix runtimes/lint-node audit --package-lock-only --omit=dev --audit-level=low --ignore-scripts

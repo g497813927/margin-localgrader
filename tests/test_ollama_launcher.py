@@ -178,14 +178,15 @@ def test_portable_copy_never_replaces_an_existing_file(tmp_path):
     ({"disabled": False, "source": "none"}, False),
     ({"disabled": True, "source": "config"}, False),
 ])
-def test_ready_requires_cloud_disabled_by_environment(monkeypatch, cloud, permitted):
+@pytest.mark.parametrize("version", launcher.REVIEWED_VERSIONS)
+def test_ready_requires_cloud_disabled_by_environment(monkeypatch, cloud, permitted, version):
     from io import BytesIO
     routes = []
     class Response(BytesIO):
         status = 200
     def open_url(url, timeout):
         routes.append(url)
-        value = {"version": launcher.TESTED_VERSION} if url.endswith("/version") else {"cloud": cloud}
+        value = {"version": version} if url.endswith("/version") else {"cloud": cloud}
         return Response(json.dumps(value).encode())
     monkeypatch.setattr(launcher.urllib.request, "build_opener", lambda *a: SimpleNamespace(open=open_url))
     process = SimpleNamespace(poll=lambda: None)
@@ -227,7 +228,7 @@ def test_windows_stop_owned_uses_only_owned_tree(monkeypatch):
     assert waits == [5]
 
 
-@pytest.mark.parametrize("version,accepted", [("0.40.3", True), ("0.40.5", True), ("0.40.4", False), ("0.41.0", False)])
+@pytest.mark.parametrize("version,accepted", [("0.40.3", True), ("0.40.5", True), ("0.40.19", True), ("0.40.4", False), ("0.41.0", False), ("0.40.19-rc1", False), ("0.40.19+local", False)])
 def test_version_guard_is_explicit_reviewed_allowlist(tmp_path, monkeypatch, version, accepted):
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=f"ollama version is {version}", stderr=""))
     if accepted:

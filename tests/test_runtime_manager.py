@@ -424,10 +424,11 @@ def test_windows_start_uses_owned_process_group_without_posix_session(harness, m
     eventually(lambda: snapshot(manager, "ollama")["state"] == "stopped")
 
 
-def test_health_accepts_reviewed_ollama_patch_version(monkeypatch):
+@pytest.mark.parametrize("version", ["0.40.3", "0.40.5", "0.40.19"])
+def test_health_accepts_reviewed_ollama_patch_version(monkeypatch, version):
     def response(request):
         key = (request.url.port, request.url.path)
-        value = {"version": "0.40.5"} if key == (11435, "/api/version") else HEALTH[key]
+        value = {"version": version} if key == (11435, "/api/version") else HEALTH[key]
         return httpx.Response(200, json=value)
     mock_health(monkeypatch, response)
     assert runtime._probe("ollama") == "ready"

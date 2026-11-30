@@ -149,7 +149,7 @@ def _probe(runtime_id):
             else:
                 version = _metadata(client, 11435, "/api/version")
                 cloud = _metadata(client, 11435, "/api/status").get("cloud", {})
-                valid = (version.get("version") in {"0.40.3", "0.40.5"} and isinstance(cloud, dict)
+                valid = (version.get("version") in {"0.40.3", "0.40.5", "0.40.19"} and isinstance(cloud, dict)
                          and cloud.get("disabled") is True and cloud.get("source") in {"env", "both"})
         return "ready" if valid else "occupied"
     except Exception:

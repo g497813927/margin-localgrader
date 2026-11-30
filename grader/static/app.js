@@ -7,6 +7,10 @@
   const DEFAULT_VISION_MODEL = "openbmb/minicpm-v4.7:1b";
   state.visionSettings = { model: DEFAULT_VISION_MODEL, auto_detect: true, detailed_crops: true };
   state.vision = { file: null, prepared: null, analysis: null, detected: [], nativeImported: false, busy: false, epoch: 0, controller: null, added: false };
+  state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
+  state.lint = { busy: false, epoch: 0, controller: null, result: null };
+  state.submissionMode = "document";
+  state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
   const selectedEntries = () => state.models.filter((entry) => entry.enabled);
   const currentModels = () => selectedEntries().map((entry) => modelSettings(entry.settings));
@@ -35,6 +39,7 @@
   }
 
   function invalidate() {
+    clearAutograde();
     state.revision += 1;
     if (state.result || state.comparison) {
       state.result = null;
@@ -56,6 +61,273 @@
     $("criteria-count").textContent = `${state.rubric.criteria.length} ${state.rubric.criteria.length === 1 ? "criterion" : "criteria"}`;
   }
 
+  function setCodeMode(enabled) {
+    enabled = state.submissionMode === "project" || enabled;
+    clearAutograde();
+    $("submission-code").checked = !!enabled;
+    $("submission-text").classList.toggle("source-code", !!enabled);
+    $("submission-text").setAttribute("wrap", enabled ? "off" : "soft");
+    $("autograde-panel").hidden = !enabled;
+    if (!enabled) $("autograde-panel").open = false;
+    renderAutogradeControls();
+  }
+
+  function renderSubmissionMode() {
+    const project = state.submissionMode === "project";
+    $("document-input").hidden = project; $("project-input").hidden = !project;
+    $("document-code-mode").hidden = project; $("submission-text").hidden = project;
+    $("submission-text").readOnly = project; $("submission-text-label").hidden = project;
+    $("autograde-filename").hidden = project; $("autograde-entrypoint").hidden = !project;
+    $("autograde-source-label").textContent = project ? "Project entrypoint" : "Source filename";
+    $("autograde-source-label").setAttribute("for", project ? "autograde-entrypoint" : "autograde-filename");
+    $("autograde-source-help").textContent = project ? "Select a source file for the chosen runtime. All included project files are available to your tests." : "One filename, without folders. Match the runtime and the class name for Java.";
+    $("mode-document").setAttribute("aria-pressed", String(!project)); $("mode-project").setAttribute("aria-pressed", String(project));
+    $("submission-mode-help").textContent = project ? "Import a code archive. Review its source with your rubric, run instructor tests locally, or use both independent checks." : "Paste text or upload a document. Review its text and detected visuals before grading.";
+    updateModelSummary();
+  }
+
+  function clearProject() {
+    state.project.epoch += 1; state.project.controller?.abort();
+    state.project.controller = null; state.project.loading = false;
+    state.project.files = []; state.project.filename = ""; state.project.excludedJava.clear();
+    $("java-compile-sources").hidden = true; $("java-compile-list").replaceChildren();
+    $("project-file").value = ""; $("project-browser").hidden = true;
+    for (const id of ["project-tree", "project-summary", "project-preview-name", "project-preview-text", "project-preview-language"]) $(id).textContent = "";
+    $("autograde-entrypoint").replaceChildren();
+    showWarnings("project-warnings", []); status("project-status", "");
+  }
+
+  function selectSubmissionMode(mode) {
+    if (!["document", "project"].includes(mode) || mode === state.submissionMode) return;
+    state.submissionMode = mode; clearSubmission(); renderSubmissionMode();
+    status("grading-status", "Workflow changed. Previous submission and results cleared; assignment, rubric, and instructor tests are kept.");
+  }
+
+  function renderProjectEntrypoints() {
+    const selected = $("autograde-entrypoint").value, runtime = selectedAutogradeRuntime();
+    const files = state.project.files.filter((file) => !runtime?.extensions || runtime.extensions.some((ext) => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
+    $("autograde-entrypoint").replaceChildren(...files.map((file) => { const option = node("option", "", file.path); option.value = file.path; return option; }));
+    $("autograde-entrypoint").value = files.some((file) => file.path === selected) ? selected : files[0]?.path || "";
+    renderJavaCompileSources(); renderAutogradeControls();
+  }
+
+  const renderProjectSource = (files) => JSON.stringify(files.map((file) => ({ path: file.path, text: file.text })));
+
+  function renderJavaCompileSources() {
+    const visible = state.submissionMode === "project" && selectedAutogradeRuntime()?.id === "java" && state.project.files.length > 0;
+    $("java-compile-sources").hidden = !visible;
+    $("java-compile-list").replaceChildren();
+    if (!visible) return;
+    const entrypoint = $("autograde-entrypoint").value;
+    state.project.excludedJava.delete(entrypoint);
+    for (const file of state.project.files.filter((item) => item.path.endsWith(".java"))) {
+      const label = node("label", "vision-review-check"), input = node("input");
+      input.type = "checkbox"; input.value = file.path;
+      input.checked = !state.project.excludedJava.has(file.path); input.disabled = file.path === entrypoint;
+      input.addEventListener("change", () => {
+        if (file.path === $("autograde-entrypoint").value) { input.checked = true; return; }
+        if (input.checked) state.project.excludedJava.delete(file.path); else state.project.excludedJava.add(file.path);
+        clearAutograde(false);
+      });
+      label.append(input, node("span", "", file.path + (input.disabled ? " (entrypoint required)" : "")));
+      $("java-compile-list").append(label);
+    }
+  }
+
+  function renderCodePreview(path, text) {
+    const extension = path.split(".").pop().toLowerCase();
+    const language = { py: "Python", java: "Java", c: "C", h: "C/C++", cpp: "C++", cc: "C++", cxx: "C++", hpp: "C++", js: "JavaScript", cjs: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", sql: "SQL", json: "JSON" }[extension];
+    const preview = $("project-preview-text"); preview.textContent = "";
+    $("project-preview-language").textContent = language ? `${language} · read-only` : "Plain text · read-only";
+    if (!text) { preview.textContent = "(Empty file)"; return; }
+    // Keep large files complete while bounding highlighting work and DOM nodes.
+    if (text.length > 100000 || (text.match(/\r\n|\n|\r/g) || []).length > 3000) {
+      preview.textContent = text; $("project-preview-language").textContent = "Plain text · large file · read-only"; return;
+    }
+    let lineNumber = 1, line = node("span", "code-line"), tokens = 0;
+    line.setAttribute("data-line", lineNumber); preview.append(line);
+    const append = (value, className = "") => {
+      for (const part of value.split(/(\r\n|\n|\r)/)) {
+        if (!part) continue;
+        line.append(node("span", className, part));
+        if (/^(\r\n|\n|\r)$/.test(part)) { line = node("span", "code-line"); line.setAttribute("data-line", ++lineNumber); preview.append(line); }
+      }
+    };
+    if (!language) { append(text); return; }
+    const keywords = new Set("False None True and as assert async await break case catch class const continue def default del do else elif enum except export extends false finally for from function if implements import in instanceof interface is lambda let new not null of or pass private protected public raise return select from where join inner outer left right on group by order having limit insert into update delete create table primary key foreign references distinct as static struct super switch this throw throws true try typedef typeof union var void volatile while with yield int float double char boolean bool long short unsigned signed String final package print".split(" "));
+    const pattern = /\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*|#[^\r\n]*|--[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\b[A-Za-z_$][\w$]*\b|\b\d+(?:\.\d+)?\b/g;
+    let cursor = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (++tokens > 20000) { preview.textContent = text; $("project-preview-language").textContent = "Plain text · large file · read-only"; return; }
+      append(text.slice(cursor, match.index)); const value = match[0];
+      const comment = value.startsWith("/*") || value.startsWith("//") || (extension === "py" && value.startsWith("#")) || (extension === "sql" && value.startsWith("--"));
+      const kind = comment ? "code-comment" : /^["'`]/.test(value) ? "code-string" : /^\d/.test(value) ? "code-number" : keywords.has(extension === "sql" ? value.toLowerCase() : value) ? "code-keyword" : "";
+      append(value, kind); cursor = match.index + value.length;
+    }
+    append(text.slice(cursor));
+  }
+
+  function showProjectFile(path) {
+    const file = state.project.files.find((item) => item.path === path);
+    if (!file) return;
+    $("project-preview-name").textContent = file.path;
+    renderCodePreview(file.path, file.text);
+    for (const button of $("project-tree").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.value === path));
+  }
+
+  async function extractProject(file) {
+    if (!file || state.busy || state.submissionMode !== "project") return;
+    if (file.size > 15 * 1024 * 1024 || !/\.(zip|tar|tar\.gz|tgz)$/i.test(file.name)) { status("project-status", "Choose one ZIP, TAR, TAR.GZ, or TGZ archive up to 15 MB.", true); return; }
+    clearSubmission();
+    const project = state.project, epoch = project.epoch, pageEpoch = state.pageEpoch;
+    project.loading = true; project.controller = new AbortController();
+    $("grade-button").disabled = true; renderAutogradeControls();
+    status("project-status", "Reading project files locally. No code is running…");
+    const form = new FormData(); form.append("file", file);
+    try {
+      const data = await api("/api/code-project/extract", { method: "POST", body: form, signal: project.controller.signal }, 60000);
+      if (epoch !== project.epoch || pageEpoch !== state.pageEpoch || state.submissionMode !== "project") return;
+      if (!Array.isArray(data.files) || !data.files.length || data.files.some((item) => !item || typeof item.path !== "string" || !item.path || typeof item.text !== "string") || new Set(data.files.map((item) => item.path)).size !== data.files.length || typeof data.source_text !== "string" || !data.source_text.trim()) throw new Error("The local server returned an invalid code project.");
+      if (data.source_text !== renderProjectSource(data.files)) throw new Error("The local server returned a mismatched project preview.");
+      project.files = data.files.map((item) => ({ path: item.path, text: item.text })); project.filename = file.name;
+      $("submission-name").value = file.name; $("submission-text").value = data.source_text;
+      $("project-tree").replaceChildren(...project.files.map((item) => {
+        const button = node("button", "project-file-button", item.path); button.type = "button"; button.value = item.path;
+        button.addEventListener("click", () => showProjectFile(item.path)); return button;
+      }));
+      $("project-summary").textContent = `${file.name} · ${project.files.length} included files · previews are read-only`;
+      $("project-browser").hidden = false; showProjectFile(project.files[0].path);
+      showWarnings("project-warnings", Array.isArray(data.warnings) ? data.warnings : []);
+      renderProjectEntrypoints(); invalidate(); updateTextMeta();
+      status("project-status", "Project imported. Review included files, choose your runtime and tests, then run either check explicitly.");
+    } catch (error) { if (epoch === project.epoch && pageEpoch === state.pageEpoch) status("project-status", error.message, true); }
+    finally { if (epoch === project.epoch && pageEpoch === state.pageEpoch) { project.loading = false; project.controller = null; setBusy(state.busy); } }
+  }
+
+  function clearAutograde(clearDiagnostics = true) {
+    if (clearDiagnostics) clearLint();
+    const review = state.autograde;
+    review.epoch += 1;
+    review.controller?.abort();
+    review.controller = null; review.busy = false; review.result = null;
+    $("autograde-result").hidden = true;
+    for (const id of ["autograde-result-title", "autograde-result-detail", "autograde-stdout", "autograde-stderr"]) $(id).textContent = "";
+    status("autograde-status", "");
+    renderAutogradeControls();
+  }
+
+  function clearLint() {
+    const review = state.lint; review.epoch += 1; review.controller?.abort();
+    review.controller = null; review.busy = false; review.result = null;
+    $("lint-result").hidden = true;
+    for (const id of ["lint-result-title", "lint-result-detail", "lint-stdout", "lint-stderr"]) $(id).textContent = "";
+    status("lint-status", ""); renderAutogradeControls();
+  }
+
+  function selectedAutogradeRuntime() {
+    return state.autograde.runtimes.find((runtime) => runtime.id === $("autograde-runtime").value);
+  }
+
+  function renderAutogradeControls() {
+    const review = state.autograde, runtime = selectedAutogradeRuntime();
+    $("autograde-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || !$("submission-code").checked || !review.available || !runtime?.installed || !$("submission-text").value.trim() || !$("autograde-tests").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
+    $("autograde-run").textContent = review.busy ? "Running local tests…" : "Run local tests";
+    const lintReady = runtime?.lint_installed === true;
+    $("lint-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || !$("submission-code").checked || !review.available || !lintReady || !$("submission-text").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
+    $("lint-run").textContent = state.lint.busy ? "Running local code checks…" : "Run local code checks";
+    $("lint-setup").textContent = runtime ? (lintReady ? `${runtime.lint_label || "Code checks"} is installed. Runs only when requested; no scores change.` : `${runtime.lint_label || "Code checks"} is not installed. Follow Set up runtimes, then refresh. Downloads require your permission.`) : "Choose a runtime to see available local code checks.";
+    $("autograde-runtime").disabled = review.loading || review.busy || state.lint.busy;
+    $("autograde-refresh").disabled = review.loading || review.busy || state.lint.busy;
+    $("autograde-template").disabled = !runtime || review.busy || state.lint.busy;
+  }
+
+  async function refreshAutogradeRuntimes() {
+    const review = state.autograde;
+    if (review.loading || review.busy || state.lint.busy) return;
+    const pageEpoch = state.pageEpoch, selected = $("autograde-runtime").value;
+    review.loading = true; renderAutogradeControls();
+    status("autograde-runtime-status", "Checking the local Docker runtime and installed images…");
+    try {
+      const result = await api("/api/autograde/runtimes", {}, 30000);
+      if (pageEpoch !== state.pageEpoch) return;
+      if (typeof result.available !== "boolean" || !Array.isArray(result.runtimes) || result.runtimes.some((item) => !item || typeof item.id !== "string" || typeof item.label !== "string" || typeof item.image !== "string" || typeof item.source_filename !== "string" || typeof item.test_template !== "string" || (item.project_test_template !== undefined && typeof item.project_test_template !== "string") || (item.extensions !== undefined && (!Array.isArray(item.extensions) || item.extensions.some((ext) => typeof ext !== "string"))) || (item.lint_installed !== undefined && typeof item.lint_installed !== "boolean") || (item.lint_label !== undefined && typeof item.lint_label !== "string") || typeof item.installed !== "boolean")) throw new Error("The local server returned an invalid runtime list.");
+      review.runtimes = result.runtimes; review.available = result.available; review.loaded = true;
+      $("autograde-runtime").replaceChildren(...review.runtimes.map((runtime) => {
+        const option = node("option", "", `${runtime.label}${runtime.installed ? "" : " · image not installed"}`); option.value = runtime.id; return option;
+      }));
+      $("autograde-runtime").value = review.runtimes.some((runtime) => runtime.id === selected) ? selected : (review.runtimes.find((runtime) => runtime.installed)?.id || review.runtimes[0]?.id || "");
+      if (!$("autograde-filename").value) $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || "";
+      renderProjectEntrypoints();
+      status("autograde-runtime-status", typeof result.message === "string" ? result.message : (result.available ? "Local Docker is ready. Choose an installed runtime." : "Local Docker is unavailable."), !result.available);
+    } catch (error) {
+      if (pageEpoch === state.pageEpoch) { review.available = false; status("autograde-runtime-status", error.message, true); }
+    } finally { review.loading = false; if (pageEpoch === state.pageEpoch) renderAutogradeControls(); }
+  }
+
+  async function runAutograde() {
+    const review = state.autograde, runtime = selectedAutogradeRuntime();
+    if (review.busy || state.lint.busy || state.busy || state.vision.busy || state.project.loading) return;
+    const projectMode = state.submissionMode === "project";
+    const filename = projectMode ? $("autograde-entrypoint").value : $("autograde-filename").value.trim(), timeout = Number($("autograde-timeout").value);
+    const source = projectMode ? state.project.files.find((file) => file.path === filename)?.text || "" : $("submission-text").value, tests = $("autograde-tests").value;
+    if (!$("submission-code").checked || !source.trim()) { status("autograde-status", "Add source code and enable Review as source code before running tests.", true); return; }
+    if (!review.available || !runtime?.installed) { status("autograde-status", "Choose an installed local runtime. Refresh runtimes after setup.", true); return; }
+    if (runtime.id === "java" && (!filename.endsWith(".java") || (projectMode && state.project.files.some((file) => file.path.toLowerCase().endsWith(".java") && !file.path.endsWith(".java"))))) { status("autograde-status", "Java source filenames must use the lowercase .java extension. Rename them before running local tests.", true); return; }
+    if (!projectMode && !/^[A-Za-z][A-Za-z0-9_-]{0,90}\.[A-Za-z0-9]{1,8}$/.test(filename)) { status("autograde-status", "Use a simple source filename starting with a letter, with one extension and no folders.", true); return; }
+    if (!tests.trim()) { status("autograde-status", "Enter your instructor test script first.", true); return; }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) { status("autograde-status", "Choose a whole-number time limit from 1 to 30 seconds.", true); return; }
+    clearAutograde(false);
+    const epoch = review.epoch, pageEpoch = state.pageEpoch;
+    review.busy = true; review.controller = new AbortController(); renderAutogradeControls();
+    status("autograde-status", `Running ${runtime.label} tests locally. Editing the source or tests discards the result; the container remains bounded by its time limit.`);
+    try {
+      const payload = { runtime_id: runtime.id, source_filename: filename, source_code: source, test_code: tests, timeout_seconds: timeout };
+      if (projectMode) payload.project_files = clone(state.project.files.filter((file) => runtime.id !== "java" || !file.path.endsWith(".java") || file.path === filename || !state.project.excludedJava.has(file.path)));
+      const result = await api("/api/autograde/run", { ...jsonRequest(payload), signal: review.controller.signal }, (timeout + 90) * 1000);
+      if (epoch !== review.epoch || pageEpoch !== state.pageEpoch) return;
+      if (!["passed", "failed", "timeout", "error"].includes(result.status) || typeof result.stdout !== "string" || typeof result.stderr !== "string" || typeof result.timed_out !== "boolean" || typeof result.truncated !== "boolean" || !(result.exit_code === null || Number.isInteger(result.exit_code)) || result.advisory_only !== true) throw new Error("The local server returned an invalid test result.");
+      review.result = result;
+      $("autograde-result-title").textContent = { passed: "Test script passed", failed: "Test script failed", timeout: "Test time limit reached", error: "Tests could not complete" }[result.status];
+      $("autograde-result-detail").textContent = [result.exit_code === null ? "No exit code." : `Exit code: ${result.exit_code}.`, result.timed_out ? "Stopped at the time limit." : "", result.truncated ? "Output was truncated at the local output limit." : "", typeof result.message === "string" ? result.message : "", "Model and instructor scores are unchanged."].filter(Boolean).join(" ");
+      $("autograde-stdout").textContent = result.stdout || "(No standard output)";
+      $("autograde-stderr").textContent = result.stderr || "(No standard error)";
+      $("autograde-result").hidden = false;
+      status("autograde-status", "Local test request finished. Review the test coverage and output before deciding a score.", result.status !== "passed");
+    } catch (error) { if (epoch === review.epoch && pageEpoch === state.pageEpoch) status("autograde-status", error.message, true); }
+    finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) { review.busy = false; review.controller = null; renderAutogradeControls(); } }
+  }
+
+  async function runLint() {
+    const review = state.lint, runtime = selectedAutogradeRuntime();
+    if (review.busy || state.autograde.busy || state.busy || state.vision.busy || state.project.loading) return;
+    const projectMode = state.submissionMode === "project";
+    const filename = projectMode ? $("autograde-entrypoint").value : $("autograde-filename").value.trim(), timeout = Number($("autograde-timeout").value);
+    const source = projectMode ? state.project.files.find((file) => file.path === filename)?.text || "" : $("submission-text").value;
+    if (!$("submission-code").checked || !source.trim()) { status("lint-status", "Add source code before running local code checks.", true); return; }
+    if (!state.autograde.available || runtime?.lint_installed !== true) { status("lint-status", "The selected code checker is not installed. Follow Set up runtimes, then refresh. No download starts automatically.", true); return; }
+    if (runtime.id === "java" && (!filename.endsWith(".java") || (projectMode && state.project.files.some((file) => file.path.toLowerCase().endsWith(".java") && !file.path.endsWith(".java"))))) { status("lint-status", "Java source filenames must use the lowercase .java extension. Rename them before running code checks.", true); return; }
+    if (!projectMode && !/^[A-Za-z][A-Za-z0-9_-]{0,90}\.[A-Za-z0-9]{1,8}$/.test(filename)) { status("lint-status", "Use a simple source filename starting with a letter, with one extension and no folders.", true); return; }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) { status("lint-status", "Choose a whole-number time limit from 1 to 30 seconds.", true); return; }
+    clearLint(); const epoch = review.epoch, pageEpoch = state.pageEpoch;
+    review.busy = true; review.controller = new AbortController(); renderAutogradeControls();
+    status("lint-status", `Running ${runtime.lint_label || "code checks"} locally. Source is checked without running the submitted program.`);
+    try {
+      const payload = { runtime_id: runtime.id, source_filename: filename, source_code: source, timeout_seconds: timeout };
+      if (projectMode) payload.project_files = clone(state.project.files);
+      const result = await api("/api/autograde/lint", { ...jsonRequest(payload), signal: review.controller.signal }, (timeout + 90) * 1000);
+      if (epoch !== review.epoch || pageEpoch !== state.pageEpoch) return;
+      if (!["passed", "failed", "timeout", "error"].includes(result.status) || typeof result.stdout !== "string" || typeof result.stderr !== "string" || typeof result.timed_out !== "boolean" || typeof result.truncated !== "boolean" || !(result.exit_code === null || Number.isInteger(result.exit_code)) || result.advisory_only !== true) throw new Error("The local server returned invalid code-check results.");
+      review.result = result;
+      $("lint-result-title").textContent = { passed: "Code checks completed", failed: "Code issues reported", timeout: "Code-check time limit reached", error: "Code checks could not complete" }[result.status];
+      $("lint-result-detail").textContent = [typeof result.diagnostic_label === "string" ? result.diagnostic_label : runtime.lint_label || "Local code checks", result.exit_code === null ? "No exit code." : `Exit code: ${result.exit_code}.`, result.truncated ? "Output was truncated at the local output limit." : "", typeof result.message === "string" ? result.message : "", "Review warnings below even when the checker exits successfully. Model and instructor scores are unchanged."].filter(Boolean).join(" ");
+      $("lint-stdout").textContent = result.stdout || "(No standard output)";
+      $("lint-stderr").textContent = result.stderr || "(No standard error)";
+      $("lint-result").hidden = false;
+      status("lint-status", "Local code checks finished. Findings are advisory and do not assign or deduct points.", result.status !== "passed");
+    } catch (error) { if (epoch === review.epoch && pageEpoch === state.pageEpoch) status("lint-status", error.message, true); }
+    finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) { review.busy = false; review.controller = null; renderAutogradeControls(); } }
+  }
+
   function updateTextMeta() {
     const text = $("submission-text").value;
     const length = Array.from(text).length;
@@ -69,9 +341,11 @@
 
   function setBusy(busy) {
     state.busy = busy;
-    for (const id of ["grade-button", "probe-model", "import-rubric", "rubric-file", "submission-file", "clear-submission", "forget-workspace"]) $(id).disabled = busy || !state.initialized;
+    for (const id of ["grade-button", "probe-model", "import-rubric", "rubric-file", "submission-file", "project-file", "clear-submission", "forget-workspace"]) $(id).disabled = busy || !state.initialized;
     $("workspace").setAttribute("aria-busy", String(busy));
+    if (state.project.loading) $("grade-button").disabled = true;
     renderVisionControls();
+    renderAutogradeControls();
     if (state.initialized) renderRuntimes();
   }
 
@@ -132,6 +406,7 @@
 
   function validate() {
     if (!state.rubric) throw new Error("The app is still loading. Please wait a moment.");
+    if (state.submissionMode === "project" && !state.project.files.length) throw new Error("Upload a code project before grading.");
     validateModelSettings();
     if (!$("submission-text").value.trim()) { $("submission-text").focus(); throw new Error("Add a submission before grading."); }
     if (Array.from($("submission-text").value).length > 200000) { $("submission-text").focus(); throw new Error("Keep the submission within 200,000 characters. Text is never silently cut."); }
@@ -255,17 +530,23 @@
       return { id: entry.id, enabled: entry.enabled, preset_id: entry.preset_id, settings };
     });
     const explanation = value.explanation_settings;
-    if (!exactKeys(explanation, ["enabled", "model"]) || typeof explanation.enabled !== "boolean" || typeof explanation.model !== "string" || explanation.model.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(explanation.model) || explanation.model.includes("://")) throw new Error("Use the name of an installed local Ollama explanation model.");
+    if (!exactKeys(explanation, ["enabled", "model", "provider", "apple_fm_endpoint"]) || typeof explanation.enabled !== "boolean" || typeof explanation.model !== "string" || explanation.model.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(explanation.model) || explanation.model.includes("://")) throw new Error("Use the name of an installed local Ollama explanation model.");
+    const explanationProvider = explanation.provider ?? "auto";
+    if (!["auto", "ollama", "apple_fm"].includes(explanationProvider)) throw new Error("Choose Automatic, local Ollama, or Apple fm for explanations.");
+    const appleEndpoint = new URL(explanation.apple_fm_endpoint ?? "http://127.0.0.1:1976");
+    if (appleEndpoint.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(appleEndpoint.hostname) || appleEndpoint.username || appleEndpoint.password || appleEndpoint.search || appleEndpoint.hash || appleEndpoint.pathname !== "/" || appleEndpoint.port === "0") throw new Error("Use an HTTP loopback address for the existing fm server, without a path or credentials.");
+    const appleHost = appleEndpoint.hostname === "[::1]" ? "[::1]" : "127.0.0.1";
+    const appleEndpointValue = `http://${appleHost}:${appleEndpoint.port || "80"}`;
     const vision = value.vision_settings === undefined ? { model: DEFAULT_VISION_MODEL } : value.vision_settings;
     if (!exactKeys(vision, ["model", "auto_detect", "detailed_crops"]) || typeof vision.model !== "string" || vision.model.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(vision.model) || vision.model.includes("://")) throw new Error("Use the name of an installed local Ollama vision model.");
     if (vision.auto_detect !== undefined && typeof vision.auto_detect !== "boolean") throw new Error("Automatic image detection must be enabled or disabled.");
     if (vision.detailed_crops !== undefined && typeof vision.detailed_crops !== "boolean") throw new Error("Detailed image reading must be enabled or disabled.");
-    return { schema_version: 1, models, explanation_settings: { enabled: explanation.enabled, model: explanation.model }, vision_settings: { model: vision.model, auto_detect: vision.auto_detect ?? true, detailed_crops: vision.detailed_crops ?? true } };
+    return { schema_version: 1, models, explanation_settings: { enabled: explanation.enabled, model: explanation.model, provider: explanationProvider, apple_fm_endpoint: appleEndpointValue }, vision_settings: { model: vision.model, auto_detect: vision.auto_detect ?? true, detailed_crops: vision.detailed_crops ?? true } };
   }
 
   function workspaceSnapshot() {
     // Explicit whitelist: never serialize rubric, assignment, submission, grades, or review notes.
-    return normalizeWorkspace({ schema_version: 1, models: state.models.map((entry) => ({ id: entry.id, enabled: entry.enabled, preset_id: entry.preset_id, settings: modelSettings(entry.settings) })), explanation_settings: { enabled: !!state.explanationSettings.enabled, model: state.explanationSettings.model }, vision_settings: { model: state.visionSettings.model, auto_detect: state.visionSettings.auto_detect ?? true, detailed_crops: state.visionSettings.detailed_crops ?? true } });
+    return normalizeWorkspace({ schema_version: 1, models: state.models.map((entry) => ({ id: entry.id, enabled: entry.enabled, preset_id: entry.preset_id, settings: modelSettings(entry.settings) })), explanation_settings: { enabled: !!state.explanationSettings.enabled, model: state.explanationSettings.model, provider: state.explanationSettings.provider ?? "auto", apple_fm_endpoint: state.explanationSettings.apple_fm_endpoint ?? "http://127.0.0.1:1976" }, vision_settings: { model: state.visionSettings.model, auto_detect: state.visionSettings.auto_detect ?? true, detailed_crops: state.visionSettings.detailed_crops ?? true } });
   }
 
   function applyWorkspace(value) {
@@ -283,7 +564,7 @@
     const count = selectedEntries().length;
     $("provider-summary").textContent = `${count} enabled · ${state.models.length} configured`;
     $("model-count").textContent = `${state.models.length} / 8 configured`;
-    if (!state.grading) $("grade-button-label").textContent = count === 1 ? "Grade with selected model" : `Grade with ${count} models`;
+    if (!state.grading) $("grade-button-label").textContent = state.submissionMode === "project" ? `Grade project with ${count} ${count === 1 ? "model" : "models"}` : (count === 1 ? "Grade with selected model" : `Grade with ${count} models`);
     $("grading-model-count").textContent = `${count} selected local ${count === 1 ? "model" : "models"}. One submission.`;
     updateTextMeta();
   }
@@ -371,10 +652,52 @@
     });
     $("explanation-enabled").checked = !!state.explanationSettings?.enabled;
     $("explanation-model").value = state.explanationSettings?.model || "qwen38-27b:q4_k_m";
+    $("explanation-provider").value = state.explanationSettings?.provider ?? "auto";
+    $("apple-fm-endpoint").value = state.explanationSettings?.apple_fm_endpoint ?? "http://127.0.0.1:1976";
+    renderExplanationSettings();
     $("vision-model").value = state.visionSettings.model;
     $("vision-auto-detect").checked = state.visionSettings.auto_detect ?? true;
     $("vision-detailed-crops").checked = state.visionSettings.detailed_crops ?? true;
     updateModelSummary(); renderPicker(); renderRuntimes();
+  }
+
+  function renderExplanationSettings() {
+    const supported = state.appleFmSupported === true;
+    if (!supported && state.explanationSettings?.provider === "apple_fm") {
+      state.explanationSettings.provider = "auto";
+    }
+    const provider = state.explanationSettings?.provider ?? "auto";
+    const select = $("explanation-provider"); select.replaceChildren();
+    const choices = [["auto", supported ? "Automatic · Apple fm when ready, otherwise local Ollama" : "Automatic · local Ollama"]];
+    if (supported) choices.push(["apple_fm", "Apple Foundation Models · on-device system"]);
+    choices.push(["ollama", "Local Ollama"]);
+    for (const [value, label] of choices) { const option = node("option", "", label); option.value = value; select.append(option); }
+    select.value = provider;
+    $("explanation-provider-help").textContent = supported
+      ? "Automatic checks for an accepted Apple license and a running local fm server before using it. If either is unavailable, it uses your installed Ollama model. A failed or declined explanation stays visible; it does not silently switch providers or change a score."
+      : "Explanations use the installed local Ollama model on this platform. Apple fm settings imported from a Mac use local Ollama here. No downloads or cloud fallback.";
+    $("ollama-explanation-field").hidden = provider === "apple_fm";
+    $("apple-fm-fields").hidden = !supported || provider === "ollama";
+    $("explanation-provider-summary").textContent = supported ? "Apple fm / Ollama · local only" : "Ollama · local only";
+  }
+
+  function explanationModelLabel() {
+    const provider = state.explanationSettings?.provider ?? "auto";
+    return provider === "apple_fm" ? "Apple Foundation Models · system (local)" : provider === "auto" ? "Automatic local explanation" : state.explanationSettings.model;
+  }
+
+  async function checkAppleFm() {
+    const button = $("check-apple-fm"); button.disabled = true;
+    status("apple-fm-status", "Checking the license and existing local server…");
+    const pageEpoch = state.pageEpoch;
+    const endpoint = $("apple-fm-endpoint").value;
+    try {
+      const settings = workspaceSnapshot().explanation_settings;
+      const result = await api("/api/explanation/check", jsonRequest(settings));
+      if (pageEpoch === state.pageEpoch && endpoint === $("apple-fm-endpoint").value) status("apple-fm-status", result.message, !result.ready);
+    } catch (error) {
+      if (pageEpoch === state.pageEpoch && endpoint === $("apple-fm-endpoint").value) status("apple-fm-status", error.message, true);
+    } finally { button.disabled = false; }
   }
 
   function renderRuntimes() {
@@ -657,7 +980,7 @@
   }
 
   async function extractFile(file, kind) {
-    if (!file || state.busy) return;
+    if (!file || state.busy || (kind === "submission" && state.submissionMode !== "document")) return;
     if (file.size > 15 * 1024 * 1024) { announce("This document exceeds the 15 MB upload limit.", true); return; }
     if (kind === "submission" && /\.(png|jpe?g|webp)$/i.test(file.name)) {
       $("vision-panel").open = true;
@@ -679,13 +1002,14 @@
       if (state.revision !== originalRevision) throw new Error("Your workspace changed while the document was being read. Import it again when you are ready to replace the text.");
       if (kind === "submission") {
         $("submission-text").value = data.text || "";
+        setCodeMode(data.submission_type === "code");
         $("submission-name").value = data.filename || file.name;
         showWarnings("extraction-warnings", data.warnings);
         updateTextMeta();
         invalidate();
         acceptedRevision = state.revision;
         if (detectVisuals && Array.isArray(data.visuals)) detected = data.visuals.filter((item) => item && Number.isInteger(item.index) && item.index >= 1 && item.index <= 300 && typeof item.label === "string");
-        status("grading-status", `Text extracted from ${file.name}${data.pages ? ` · ${data.pages} ${data.pages === 1 ? "page" : "pages"}` : ""}.${detected.length ? ` ${detected.length} visual ${detected.length === 1 ? "item" : "items"} detected for review below.` : ""} Check it before grading.`);
+        status("grading-status", `${data.submission_type === "code" ? "Source code imported" : "Text extracted"} from ${file.name}${data.pages ? ` · ${data.pages} ${data.pages === 1 ? "page" : "pages"}` : ""}.${detected.length ? ` ${detected.length} visual ${detected.length === 1 ? "item" : "items"} detected for review below.` : ""} Check it before grading.`);
       } else {
         state.rubric.instructions = data.text || "";
         invalidate();
@@ -766,7 +1090,7 @@
       if (!rows.every((row) => row?.level_id && row.points != null)) continue;
       const unanimous = rows.every((row) => row.level_id === rows[0].level_id);
       if (unanimous && rows[0].points >= maxFor(criterion)) continue;
-      state.explanations.push({ criterion_id: criterion.id, mode: unanimous ? "agreement" : "disagreement", status: "pending", model: state.explanationSettings.model, message: "Waiting for the local explanation model. Scores stay unchanged." });
+      state.explanations.push({ criterion_id: criterion.id, mode: unanimous ? "agreement" : "disagreement", status: "pending", model: explanationModelLabel(), message: "Waiting for the local explanation model. Scores stay unchanged." });
     }
   }
 
@@ -798,7 +1122,7 @@
         container.append(retry);
       }
     }
-    container.append(node("p", "field-help", `${record.model || "Local Ollama model"} · Explanation only. Model and instructor scores are unchanged.`));
+    container.append(node("p", "field-help", `${record.model || "Local explanation model"} · Explanation only. Model and instructor scores are unchanged.`));
   }
 
   function currentExplanation(context) {
@@ -821,7 +1145,7 @@
     if (container) renderExplanation(record, container);
     const decisions = comparison.results.map((entry, index) => { const row = entry.result.criteria.find((item) => item.id === record.criterion_id); const model = payload.models[index]; return { model: entry.result.model, provider: entry.result.provider, endpoint: model.provider === "systemone" ? model.endpoint : null, level_id: row.level_id, points: row.points, ok: true }; });
     try {
-      const response = await api("/api/explain", jsonRequest({ rubric: payload.rubric, text: payload.text, assignment_details: payload.assignment_details, grading_guidance: payload.grading_guidance, criterion_id: record.criterion_id, decisions, comparison_receipt: receipt, settings }));
+      const response = await api("/api/explain", jsonRequest({ rubric: payload.rubric, text: payload.text, submission_type: payload.submission_type, assignment_details: payload.assignment_details, grading_guidance: payload.grading_guidance, criterion_id: record.criterion_id, decisions, comparison_receipt: receipt, settings }));
       if (!currentExplanation(context)) return;
       Object.assign(record, response, { criterion_id: record.criterion_id });
       if (record.status === "ok") delete record.message;
@@ -876,7 +1200,7 @@
     const context = node("details", "grading-guidance-context");
     context.append(node("summary", "", "Instructor grading guidance used"), node("p", "criterion-guidance", (result.grading_guidance ?? state.gradingGuidance) || "No additional instructor grading guidance was provided."));
     content.append(context);
-    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "Local Ollama reviews disagreements or unanimous below-full-credit ratings when at least two selected models all return assigned levels. A disagreement review may identify an advisory best-fit rubric level; no model or instructor scores change."));
+    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "The selected local explanation provider reviews disagreements or unanimous below-full-credit ratings when at least two selected models all return assigned levels. A disagreement review may identify an advisory best-fit rubric level; no model or instructor scores change."));
     const overview = node("div", "result-overview");
     const score = node("div", "result-score");
     const total = node("strong", "", "—"); total.id = "final-total"; score.append(total, node("span", "", `/ ${fmt(result.max_points)}`));
@@ -967,13 +1291,14 @@
   }
 
   async function grade() {
-    if (state.busy || state.vision.busy) return;
+    if (state.busy || state.vision.busy || state.project.loading) return;
     announce("");
     try { validate(); } catch (error) { announce(error.message, true); return; }
     const revision = state.revision;
     const pageEpoch = state.pageEpoch;
     const models = currentModels();
-    const payload = { rubric: clone(state.rubric), assignment_details: state.assignmentDetails, grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_name: $("submission-name").value.trim() || "Untitled submission" };
+    const payload = { rubric: clone(state.rubric), assignment_details: state.assignmentDetails, grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_type: $("submission-code").checked ? "code" : "text", submission_name: $("submission-name").value.trim() || "Untitled submission" };
+    if (state.submissionMode === "project") { payload.project_files = clone(state.project.files); payload.text = renderProjectSource(state.project.files); }
     state.grading = true; setBusy(true);
     $("grade-button-label").textContent = "Comparing locally…";
     $("grade-button-icon").textContent = "";
@@ -1001,17 +1326,53 @@
   }
 
   function clearSubmission() {
+    clearProject();
     clearVision();
+    setCodeMode(false);
+    $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || "";
     $("submission-text").value = "";
     $("submission-name").value = "";
     $("submission-file").value = "";
     showWarnings("extraction-warnings", []);
     invalidate(); updateTextMeta(); status("grading-status", "Ready for the next student. Previous text, filename, and grade cleared; your rubric, assignment details, and instructor guidance are kept.");
     announce("");
-    $("submission-text").focus();
+    (state.submissionMode === "project" ? $("project-file") : $("submission-text")).focus();
   }
 
   function bindEvents() {
+    $("mode-document").addEventListener("click", () => selectSubmissionMode("document"));
+    $("mode-project").addEventListener("click", () => selectSubmissionMode("project"));
+    $("project-file").addEventListener("change", () => {
+      const files = $("project-file").files, file = files[0], count = files.length; $("project-file").value = "";
+      if (count > 1) { status("project-status", "Choose one project archive at a time.", true); return; }
+      return extractProject(file);
+    });
+    const projectDrop = $("project-drop");
+    for (const type of ["dragenter", "dragover"]) projectDrop.addEventListener(type, (event) => { event.preventDefault(); if (!state.busy) projectDrop.classList.add("dragover"); });
+    for (const type of ["dragleave", "drop"]) projectDrop.addEventListener(type, (event) => { event.preventDefault(); projectDrop.classList.remove("dragover"); });
+    projectDrop.addEventListener("drop", (event) => { event.preventDefault(); projectDrop.classList.remove("dragover"); if (event.dataTransfer.files.length > 1) { status("project-status", "Choose one project archive at a time.", true); return; } return extractProject(event.dataTransfer.files[0]); });
+    $("autograde-entrypoint").addEventListener("change", () => { clearAutograde(); renderJavaCompileSources(); });
+    $("autograde-panel").addEventListener("toggle", () => {
+      if ($("autograde-panel").open && $("submission-code").checked && !state.autograde.loaded) return refreshAutogradeRuntimes();
+    });
+    $("autograde-refresh").addEventListener("click", refreshAutogradeRuntimes);
+    $("autograde-runtime").addEventListener("change", () => {
+      clearAutograde();
+      $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || "";
+      renderProjectEntrypoints();
+      status("autograde-status", "Review your test script for the selected runtime, or use its template.");
+    });
+    $("autograde-template").addEventListener("click", () => {
+      const runtime = selectedAutogradeRuntime();
+      if (!runtime) return;
+      clearAutograde();
+      $("autograde-tests").value = state.submissionMode === "project" ? (runtime.project_test_template || runtime.test_template) : runtime.test_template;
+      renderAutogradeControls();
+      status("autograde-status", "Example tests inserted. Adapt them to your assignment before running.");
+    });
+    for (const id of ["autograde-filename", "autograde-tests", "autograde-timeout"]) $(id).addEventListener("input", clearAutograde);
+    $("autograde-run").addEventListener("click", runAutograde);
+    $("lint-run").addEventListener("click", runLint);
     $("vision-file").addEventListener("change", () => {
       const files = $("vision-file").files;
       const file = files[0];
@@ -1057,10 +1418,14 @@
     });
     $("explanation-enabled").addEventListener("change", () => { state.explanationSettings.enabled = $("explanation-enabled").checked; invalidate(); });
     $("explanation-model").addEventListener("input", () => { state.explanationSettings.model = $("explanation-model").value; invalidate(); });
+    $("explanation-provider").addEventListener("change", () => { state.explanationSettings.provider = $("explanation-provider").value; status("apple-fm-status", ""); renderExplanationSettings(); invalidate(); });
+    $("apple-fm-endpoint").addEventListener("input", () => { state.explanationSettings.apple_fm_endpoint = $("apple-fm-endpoint").value; status("apple-fm-status", ""); invalidate(); });
+    $("check-apple-fm").addEventListener("click", checkAppleFm);
     $("assignment-details").addEventListener("input", (event) => { state.assignmentDetails = event.target.value; invalidate(); });
     $("grading-guidance").addEventListener("input", (event) => { state.gradingGuidance = event.target.value; invalidate(); });
     $("rubric-title").addEventListener("input", (event) => { state.rubric.title = event.target.value; invalidate(); });
     $("rubric-instructions").addEventListener("input", (event) => { state.rubric.instructions = event.target.value; invalidate(); });
+    $("submission-code").addEventListener("change", () => { setCodeMode($("submission-code").checked); invalidate(); });
     $("submission-text").addEventListener("input", () => { invalidate(); updateTextMeta(); });
     $("submission-name").addEventListener("input", invalidate);
     $("add-criterion").addEventListener("click", () => { const id = uid("criterion"); state.rubric.criteria.push({ id, name: "New criterion", description: "", levels: [{ id: uid("level"), label: "Meets expectations", points: 5, description: "" }, { id: uid("level"), label: "Needs improvement", points: 0, description: "" }] }); state.expandedCriteria.add(id); invalidate(); renderRubric(); const input = $("criteria-editor").lastElementChild.querySelector(".criterion-name"); input.focus(); input.select(); });
@@ -1124,6 +1489,7 @@
       state.assignmentDetails = ""; $("assignment-details").value = "";
       state.gradingGuidance = ""; $("grading-guidance").value = "";
       clearSubmission(); renderRubric(); renderSettings();
+      $("autograde-tests").value = ""; $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || ""; $("autograde-timeout").value = "15"; renderAutogradeControls();
       $("rubric-file").value = ""; status("model-status", ""); announce("Workspace cleared. Your rubric, assignment details, and instructor guidance are blank, and default model settings are restored in this page. Any explicitly saved configuration is unchanged.");
     });
     $("grade-button").addEventListener("click", grade);
@@ -1140,10 +1506,13 @@
     window.addEventListener("pagehide", () => {
       state.revision += 1;
       state.pageEpoch += 1;
+      clearProject();
       clearVision();
       stopRuntimePolling();
       for (const controller of activeRequests) controller.abort();
       $("submission-text").value = ""; $("submission-name").value = ""; $("submission-file").value = "";
+      setCodeMode(false);
+      $("autograde-tests").value = ""; $("autograde-filename").value = "";
       state.result = null; state.comparison = null; state.overrides = {}; state.explanations = []; state.explanationContext = null; state.explanationElements.clear();
       $("results-content").replaceChildren(); $("results-content").hidden = true; $("result-actions").hidden = true; $("results-empty").hidden = false;
       showWarnings("extraction-warnings", []); announce(""); status("grading-status", ""); status("model-status", ""); status("workspace-status", ""); status("runtime-status", "");
@@ -1156,12 +1525,15 @@
     // Disable browser autofill for text that can contain student data.
     for (const input of document.querySelectorAll("input,textarea")) input.setAttribute("autocomplete", "off");
     $("submission-text").value = ""; $("submission-name").value = ""; $("assignment-details").value = ""; $("grading-guidance").value = "";
+    $("autograde-tests").value = ""; $("autograde-filename").value = ""; $("autograde-timeout").value = "15";
+    clearProject(); setCodeMode(false); renderSubmissionMode();
     clearVision();
     try {
       const [defaultsResponse, catalogResponse, workspaceResponse] = await Promise.allSettled([api("/api/defaults", {}, 20000), api("/api/model-catalog", {}, 20000), api("/api/workspace", {}, 20000)]);
       if (defaultsResponse.status !== "fulfilled") throw defaultsResponse.reason;
       if (catalogResponse.status !== "fulfilled") throw catalogResponse.reason;
       const defaults = defaultsResponse.value, catalog = catalogResponse.value;
+      state.appleFmSupported = defaults.apple_fm_supported === true;
       if (!Array.isArray(defaults.comparison_models) || !defaults.comparison_models.length || defaults.comparison_models.length > 8) throw new Error("Local model defaults are unavailable. Restart the updated application, then open a fresh page.");
       if (!Array.isArray(catalog.models) || catalog.models.some((item) => !["laya", "clef", "startlux", "d3"].includes(item.id) || !item.settings)) throw new Error("The local model catalog is unavailable.");
       state.catalog = catalog.models.map((item) => ({ ...item, settings: modelSettings(item.settings) }));

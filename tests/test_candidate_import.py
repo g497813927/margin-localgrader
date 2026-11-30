@@ -109,6 +109,16 @@ def test_all_pins_import_only_the_local_digest_then_verify(prepared, candidate):
     assert prepared["source"].read_bytes() == prepared["data"]
 
 
+@pytest.mark.parametrize("version", importer.REVIEWED_VERSIONS)
+def test_reviewed_runtime_import_preserves_guards_and_reports_actual_version(prepared, version):
+    with server(prepared, version=version) as (client, requests):
+        result = importer.import_candidate("qwen38_4b", client=client)
+    assert result["version"] == version
+    assert all(request.url.host == "127.0.0.1" and request.url.port == 11435 for request in requests)
+    assert requests[0].url.path == "/api/version"
+    assert requests[1].url.path == "/api/status"
+
+
 def test_qwen36_descriptive_tag_uses_verified_base_quantization(prepared):
     assert importer.MODEL_NAMES["qwen36"] == "qwen36-35b-a3b:ud_q4_k_xl"
     with server(prepared, candidate="qwen36") as (client, requests):
@@ -167,8 +177,9 @@ def test_requires_daemon_cloud_disabled_by_environment_before_writes(prepared, c
     assert not any(r.method == "POST" for r in requests)
 
 
-def test_rejects_wrong_runtime_before_writes(prepared):
-    with server(prepared, version="0.40.2") as (client, requests):
+@pytest.mark.parametrize("version", ["0.40.2", "0.40.20", "0.40.19-rc1", "0.40.19+local"])
+def test_rejects_wrong_runtime_before_writes(prepared, version):
+    with server(prepared, version=version) as (client, requests):
         with pytest.raises(importer.ImportError, match="0.40.3"):
             importer.import_candidate("qwen38_4b", client=client)
     assert len(requests) == 1
