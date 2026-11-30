@@ -19,14 +19,14 @@ function setup() {
     focus() {} select() {} click() { return this.listeners.get('click')?.(); } remove() {} scrollIntoView() {} checkValidity() { return true; } setCustomValidity() {}
   }
   const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
-  let pending; const requests = [];
+  let pending; const requests = [], timeoutDelays = [];
   const context = vm.createContext({
     document: { getElementById: get, createElement: tag => new Element(tag), querySelector: () => new Element(), querySelectorAll: () => [], body: new Element() },
     window: { addEventListener: (name, fn) => windowEvents.set(name, fn), matchMedia: () => ({ matches: true }) },
     fetch: (url, options) => new Promise(resolve => { pending = { url, options, resolve }; requests.push(pending); }),
-    FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, crypto: webcrypto
+    FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout:(callback,delay,...args)=>{timeoutDelays.push(delay);return setTimeout(callback,delay,...args);}, clearTimeout, setInterval, clearInterval, crypto: webcrypto
   });
-  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints, runLint, renderCodePreview };\n})();');
+  const code = original.replace('  init();\n})();', '  globalThis.__test = { state, activeRequests, bindEvents, grade, extractFile, prepareVision, analyzeVision, appendVision, clearVision, exportResult, resultCsvRows, refreshTotal, clearSubmission, normalizeRubric, validate, renderSettings, renderPicker, renderResults, init, modelSettings, currentModels, selectedEntries, addModel, moveModel, removeModel, workspaceSnapshot, normalizeWorkspace, applyWorkspace, workspaceAction, refreshRuntimes, runtimeAction, stopRuntimePolling, refreshAutogradeRuntimes, runAutograde, clearAutograde, renderAutogradeControls, selectSubmissionMode, extractProject, renderProjectEntrypoints, runLint, renderCodePreview, runStudentEvidence, renderStudentTests };\n})();');
   vm.runInContext(code, context);
   const test = context.__test;
   test.state.rubric = { title: 'Synthetic rubric', instructions: '', criteria: [{ id: 'c', name: 'Reasoning', description: 'Explain the reasoning clearly.', levels: [{ id:'yes', label:'Demonstrated', description:'', points:9 }, {id:'no',label:'Not demonstrated',description:'',points:0}] }] };
@@ -34,12 +34,129 @@ function setup() {
   test.state.explanationSettings={enabled:false,model:'qwen38-27b:q4_k_m'};
   test.state.initialized = true;
   const result = {total:9,max_points:9,criteria:[{id:'c',name:'Reasoning',points:9,max_points:9}],rubric:test.state.rubric,submission_name:'Synthetic student',assignment_details:'Synthetic assignment',grading_guidance:'Supportive guidance used for this grade'};
-  return { test, get, windowEvents, result, requests, pending:()=>pending };
+  return { test, get, windowEvents, result, requests, timeoutDelays, pending:()=>pending };
 }
 function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,preset_id:null,settings:test.modelSettings(settings)}; }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  {
+    const {test,get,pending,requests,result}=setup(); test.selectSubmissionMode('project');
+    test.state.project.files=[{path:'src/main.py',text:'def add(a,b): return a+b'},{path:'tests/test_main.py',text:'import unittest'}];
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',extensions:['.py'],installed:true,lint_installed:true,student_tests_installed:true,student_coverage_supported:true}];
+    get('autograde-runtime').value='python';get('autograde-timeout').value='15';get('student-timeout').value='15';get('submission-code').checked=true;get('submission-text').value='project';get('autograde-tests').value='assert True';test.bindEvents();
+    test.renderStudentTests();test.state.result=result;test.state.overrides={c:7};
+    const before=JSON.stringify([test.state.result,test.state.overrides]);
+    assert.deepEqual([...test.state.student.selected],['tests/test_main.py']);
+    get('student-coverage-collect').checked=true;
+    const running=test.runStudentEvidence();const payload=JSON.parse(pending().options.body);
+    assert.equal(pending().url,'/api/autograde/student-tests');assert.deepEqual(payload.test_paths,['tests/test_main.py']);assert.equal(payload.collect_coverage,true);assert.equal(payload.project_files.length,2);
+    const studentRequest=pending(), studentEpoch=test.state.student.epoch;
+    get('autograde-tests').value='assert 1 == 1';get('autograde-tests').listeners.get('input')();
+    assert.equal(studentRequest.options.signal.aborted,false,'Instructor edits do not cancel a student run');
+    assert.equal(test.state.student.epoch,studentEpoch);assert.equal(test.state.student.busy,true);
+    await test.runLint();await test.runAutograde();assert.equal(requests.length,1,'Student tests exclude concurrent local checks');
+    respond(pending(),{status:'passed',exit_code:0,stdout:'<script>not html</script>',stderr:'',advisory_only:true});await running;
+    assert.match(get('student-tests-output').textContent,/<script>not html<\/script>/);assert.equal(get('student-tests-output').children.length,0);
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before,'Student tests preserve grading');
+    const testOutput=get('student-tests-output').textContent, testResult=test.state.student.result;
+    const coverage=test.runStudentEvidence(true);assert.equal(pending().url,'/api/autograde/coverage');
+    assert.equal(get('student-tests-output').textContent,testOutput,'Reading submitted reports preserves fresh execution output');
+    assert.equal(test.state.student.result,testResult);
+    respond(pending(),{advisory_only:true,reports:[{path:'coverage.xml',format:'Cobertura',line_covered:1,line_total:2,line_percent:50,branch_covered:null,branch_total:null,branch_percent:null}],warnings:[]});await coverage;
+    assert.match(get('student-coverage-output').textContent,/student-supplied, unverified/);assert.match(get('student-coverage-output').textContent,/1\/2 \(50%\)/);assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before);
+    const reportOutput=get('student-coverage-output').textContent, reportResult=test.state.student.coverageResult;
+    get('autograde-entrypoint').value='src/main.py';
+    const instructor=test.runAutograde();const instructorRequest=pending();
+    assert.equal(instructorRequest.url,'/api/autograde/run');
+    assert.equal(get('student-tests-output').textContent,testOutput);assert.equal(get('student-coverage-output').textContent,reportOutput);
+    respond(instructorRequest,{status:'passed',exit_code:0,stdout:'instructor result',stderr:'',timed_out:false,truncated:false,advisory_only:true});await instructor;
+    assert.equal(test.state.student.result,testResult);assert.equal(test.state.student.coverageResult,reportResult);
+    const stale=test.runStudentEvidence();const request=pending();
+    assert.equal(get('student-coverage-output').textContent,reportOutput,'Refreshing tests preserves the submitted report');
+    test.clearSubmission();
+    assert.equal(request.options.signal.aborted,true);respond(request,{status:'passed',stdout:'stale',stderr:'',advisory_only:true});await stale;
+    assert.equal(get('student-tests-output').textContent,'');assert.equal(test.state.student.selected.size,0);
+  }
+  // Runtime and test inputs invalidate only the evidence they actually change.
+  for (const field of ['student-timeout','student-coverage-collect','autograde-runtime']) {
+    const {test,get,pending}=setup();test.selectSubmissionMode('project');test.bindEvents();
+    test.state.project.files=[{path:'test_main.py',text:'import unittest'}];
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',extensions:['.py'],installed:true,student_tests_installed:true,student_coverage_supported:true}];
+    get('autograde-runtime').value='python';get('student-timeout').value='15';test.renderStudentTests();
+    const running=test.runStudentEvidence(), request=pending();
+    get(field).listeners.get(field==='student-timeout'?'input':'change')();
+    assert.equal(request.options.signal.aborted,true,field+' invalidates a running test');
+    respond(request,{status:'passed',stdout:'stale',stderr:'',advisory_only:true});await running;
+    assert.equal(get('student-tests-output').textContent,'');
+  }
+  {
+    const {test,get,pending}=setup();test.selectSubmissionMode('project');test.bindEvents();
+    test.state.project.files=[{path:'coverage.xml',text:'<coverage/>'}];get('student-timeout').value='15';
+    const reading=test.runStudentEvidence(true), request=pending();
+    get('student-timeout').value='20';get('student-timeout').listeners.get('input')();
+    assert.equal(request.options.signal.aborted,false,'Changing test timeout cannot cancel an independent report read');
+    assert.equal(test.state.student.busy,true);
+    respond(request,{reports:[],warnings:['No report data'],advisory_only:true});await reading;
+    assert.match(get('student-coverage-output').textContent,/No report data/);
+  }
+  {
+    const {test,get}=setup();test.selectSubmissionMode('project');
+    test.state.project.files=['Contest.java','Latest.java','MathTest.java','MathTests.java','TestMath.java','helper_test.java'].map(path=>({path,text:'class Fixture {}'}));
+    test.state.autograde.runtimes=[{id:'java',extensions:['.java'],student_tests_installed:true}];get('autograde-runtime').value='java';
+    test.renderStudentTests();
+    assert.deepEqual([...test.state.student.selected],['MathTest.java','MathTests.java','TestMath.java','helper_test.java']);
+  }
+  for (const [runtime,extensions] of [['python',['.py']],['node',['.js','.mjs','.cjs']],['java',['.java']],['c',['.c']],['cpp',['.cpp']]]) {
+    const {test,get}=setup();test.selectSubmissionMode('project');
+    const suffixes=['c','cpp'].includes(runtime)?['.sh']:extensions;
+    const accepted=suffixes.map(ext=>'test_value'+ext);
+    const rejected=suffixes.map(ext=>'test_upper'+ext.toUpperCase());
+    test.state.project.files=[...accepted,...rejected].map(path=>({path,text:'synthetic'}));
+    test.state.autograde.runtimes=[{id:runtime,extensions,installed:true,student_tests_installed:true}];get('autograde-runtime').value=runtime;
+    test.state.student.selected=new Set(rejected);
+    test.renderStudentTests();
+    assert.deepEqual([...test.state.student.selected],accepted,'Only canonical lowercase test suffixes are selectable');
+    assert.deepEqual(get('student-test-files').querySelectorAll('input').map(input=>input.value),accepted);
+    assert.match(get('student-tests-help').textContent,/lowercase extensions/);
+  }
+  for (const timeout of ['-100', '120', '']) {
+    const {test,get,pending,timeoutDelays}=setup();test.selectSubmissionMode('project');
+    test.state.project.files=[{path:'coverage.xml',text:'<coverage/>'}];get('student-timeout').value=timeout;
+    const reading=test.runStudentEvidence(true);
+    assert.equal(timeoutDelays.at(-1),30000,'Importing reports has its own bounded timeout, independent of execution settings');
+    assert.equal(pending().url,'/api/autograde/coverage');
+    respond(pending(),{reports:[],warnings:[],advisory_only:true});await reading;
+    assert.match(get('student-coverage-output').textContent,/No supported coverage reports/);
+  }
+  for (const runner of ['maven','gradle']) {
+    const {test,get,pending,requests,result}=setup();test.selectSubmissionMode('project');test.bindEvents();
+    const manifest=runner==='maven'?'pom.xml':'build.gradle.kts';
+    test.state.project.files=[{path:'nested/'+manifest,text:'synthetic build'},{path:'nested/src/Calc.java',text:'class Calc {}'},{path:'nested/test/CalcTest.java',text:'class CalcTest {}'}];
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',extensions:['.java'],student_tests_installed:true,student_coverage_supported:true,build_runners:[{id:runner,label:runner,image:'local-test-image',installed:true}]}];
+    get('autograde-runtime').value='java';get('student-java-runner').value=runner;get('student-java-runner').listeners.get('change')();
+    assert.equal(get('student-timeout').value,'60');assert.equal(get('student-timeout').max,'120');
+    assert.equal(get('student-build-root').value,'nested');assert.equal(get('student-test-selection').hidden,true);
+    test.state.result=result;test.state.overrides={c:8};const before=JSON.stringify([test.state.result,test.state.overrides]);
+    get('student-coverage-collect').checked=true;const running=test.runStudentEvidence();const body=JSON.parse(pending().options.body);
+    assert.deepEqual(body.test_paths,[]);assert.equal(body.java_runner,runner);assert.equal(body.build_root,'nested');assert.equal(body.timeout_seconds,60);
+    respond(pending(),{status:'passed',build_note:'Missing dependencies require a separate, approved setup rebuild.',stdout:'offline build result',stderr:'',advisory_only:true});await running;
+    assert.match(get('student-tests-output').textContent,/Missing dependencies require a separate, approved setup rebuild/);
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before);
+    get('student-timeout').value='121';await test.runStudentEvidence();assert.equal(requests.length,1,'Build timeout is bounded');
+    test.state.autograde.runtimes[0].build_runners[0].installed=false;test.renderAutogradeControls();assert.equal(get('student-tests-run').disabled,true);
+  }
+  {
+    const {test,get,pending}=setup();test.selectSubmissionMode('project');test.bindEvents();
+    test.state.project.files=[{path:'settings.gradle.kts',text:'include("app")'},{path:'app/build.gradle',text:'plugins { id "java" }'},{path:'app/settings.gradle',text:'rootProject.name = "app"'}];
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',extensions:['.java'],student_tests_installed:false,build_runners:[{id:'gradle',image:'margin-student-gradle:1',installed:true}]}];
+    get('autograde-runtime').value='java';get('student-java-runner').value='gradle';get('student-java-runner').listeners.get('change')();
+    assert.deepEqual(get('student-build-root').children.map(option=>option.value),['.','app'],'Settings-only roots are included and duplicate roots appear once');
+    assert.equal(get('student-build-root').children[0].textContent,'Project root');
+    assert.equal(get('student-tests-run').disabled,false,'The Gradle image can run without the direct JUnit image');
+    const running=test.runStudentEvidence();assert.equal(JSON.parse(pending().options.body).build_root,'.');
+    respond(pending(),{status:'passed',stdout:'multi-project test suite',stderr:'',advisory_only:true});await running;
+  }
   {
     const {test,get}=setup();
     test.state.appleFmSupported=false;

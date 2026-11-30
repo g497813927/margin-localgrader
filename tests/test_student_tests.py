@@ -1,0 +1,388 @@
+import ast
+import io
+import subprocess
+import sys
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+from grader import autograde, student_tests
+
+
+def files():
+    return [{"path": "add.py", "text": "def add(a,b): return a+b\n"},
+            {"path": "test_add.py", "text": "import unittest\nclass Check(unittest.TestCase):\n def test_add(self): self.assertEqual(2+3,5)\n"}]
+
+
+def test_student_tests_use_bounded_existing_runner(monkeypatch):
+    seen = []
+    def run(*args, **kwargs):
+        seen.append((args, kwargs))
+        return {"status": "passed", "message": "instructor test process", "advisory_only": True}
+    monkeypatch.setattr(autograde, "_run", run)
+    result = student_tests.run_student_tests("python", files(), ["test_add.py"], collect_coverage=True)
+    assert result["test_origin"] == "student"
+    assert result["advisory_only"] is True and "score" not in result
+    assert "suite.countTestCases()" in seen[0][1]["student_script"]
+    assert "trace.Trace" in seen[0][1]["student_script"]
+    assert seen[0][0][5] == sorted(files(), key=lambda x: x["path"])
+
+
+@pytest.mark.parametrize("paths", [["../bad.py"], ["absent.py"], ["test_add.py", "test_add.py"], []])
+def test_invalid_selection_never_launches(monkeypatch, paths):
+    monkeypatch.setattr(autograde, "_run", lambda *a, **k: pytest.fail("must not launch"))
+    with pytest.raises(ValueError):
+        student_tests.run_student_tests("python", files(), paths)
+
+
+@pytest.mark.parametrize("runtime,path", [
+    ("python", "test_value.PY"), ("python", "checks/test_value.PY"),
+    ("node", "test_value.JS"), ("node", "test_value.MJS"), ("node", "test_value.CJS"),
+    ("java", "ValueTest.JAVA"), ("c", "test_value.SH"), ("cpp", "test_value.SH"),
+])
+def test_noncanonical_test_extensions_rejected_before_launch(monkeypatch, runtime, path):
+    monkeypatch.setattr(autograde, "_run", lambda *a, **k: pytest.fail("must not launch"))
+    with pytest.raises(autograde.AutogradeError, match="lowercase filename extensions"):
+        student_tests.run_student_tests(runtime, [{"path": path, "text": "synthetic"}], [path])
+
+
+@pytest.mark.parametrize("runtime,source,test", [
+    ("python", "A.PY", "test_value.py"), ("node", "A.JS", "test_value.js"),
+    ("c", "A.C", "test_value.sh"), ("cpp", "A.CPP", "test_value.sh"),
+])
+def test_source_candidate_casing_matches_project_validation(monkeypatch, runtime, source, test):
+    seen = []
+    def run(*args, **kwargs):
+        seen.append(args[1])
+        return {"status": "passed", "message": "student test", "advisory_only": True}
+    monkeypatch.setattr(autograde, "_run", run)
+    result = student_tests.run_student_tests(runtime, [
+        {"path": source, "text": "synthetic source"}, {"path": test, "text": "synthetic test"},
+    ], [test])
+    assert seen == [source]
+    assert result["advisory_only"] is True and "score" not in result
+
+
+def test_java_script_disables_processors_and_requires_tests():
+    project = [{"path": "src/example/AddTest.java", "text": "package example;\npublic class AddTest {}"}]
+    script = student_tests._script("java", project, [project[0]["path"]], True)
+    assert "-proc:none" in script
+    assert "--select-class example.AddTest" in script
+    assert "--fail-if-no-tests" in script
+    assert "jacocoagent.jar" in script
+    assert "selected test classes excluded" in script
+    assert "example/AddTest.class" in script
+
+
+def test_internal_command_override_retains_sandbox():
+    command = autograde._command(["docker"], autograde._BY_ID["python"], "sha256:abc", "test", "add.py", 15,
+                                files(), command_override="exec /bin/sh /work/margin-student.sh")
+    for option in ["--network=none", "--read-only", "--pull=never", "--log-driver=none"]:
+        assert option in command
+    assert command[-1].endswith("exec /bin/sh /work/margin-student.sh")
+
+
+def test_student_script_archived_outside_project():
+    from dataclasses import replace
+    runtime = replace(autograde._BY_ID["python"], test_filename="margin-student.sh")
+    archive = autograde._archive(runtime, "add.py", files()[0]["text"], "echo ok\n", files())
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        assert set(tar.getnames()) == {"project/add.py", "project/test_add.py", "margin-student.sh"}
+
+
+def test_student_endpoint_preserves_lock_and_no_grade(monkeypatch):
+    from fastapi.testclient import TestClient
+    import importlib
+    app = importlib.import_module("grader.app")
+    client = TestClient(app.app)
+    monkeypatch.setattr(student_tests, "run_student_tests", lambda **k: {"advisory_only": True, "test_origin": "student"})
+    payload = {"runtime_id": "python", "project_files": files(), "test_paths": ["test_add.py"]}
+    assert client.post("/api/autograde/student-tests", json=payload).json()["advisory_only"] is True
+    with app.AUTOGRADE_LOCK:
+        assert client.post("/api/autograde/student-tests", json=payload).status_code == 409
+    assert client.post("/api/autograde/student-tests", json=payload, headers={"Origin":"https://example.com"}).status_code == 403
+
+
+def test_python_template_preserves_placeholder_words_in_selected_path():
+    path = "test_COVERAGE_PATHS.py"
+    script = student_tests._script("python", [{"path": path, "text": "pass"}], [path], True)
+    assert "'/work/project/test_COVERAGE_PATHS.py'" in script
+    assert "COVERAGE = True" in script
+    assert "for index, path in enumerate(PATHS):" in script
+
+
+def test_python_import_root_discovery_stops_at_project_boundary():
+    project = [{"path": "__init__.py", "text": ""},
+               {"path": "checks/__init__.py", "text": ""},
+               {"path": "checks/test_one.py", "text": "pass"}]
+    script = student_tests._script("python", project, ["checks/test_one.py"], False)
+    assert "subprocess.run" not in script
+    assert "'/work/project/checks/test_one.py'" in script
+
+
+def _run_synthetic_python(tmp_path, project, paths, coverage=False):
+    """Run only these authored fixtures, never an uploaded/student source file."""
+    for file in project:
+        path = tmp_path / file["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(file["text"], encoding="utf-8")
+    shell = student_tests._script("python", project, paths, coverage)
+    code = shell.split("<<'MARGIN_PYTHON'\n", 1)[1].rsplit("MARGIN_PYTHON\n", 1)[0]
+    code = code.replace("/work/project", tmp_path.as_posix())
+    return subprocess.run([sys.executable, "-I", "-c", code], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=10)
+
+
+def test_packaged_python_tests_initialize_parents_and_keep_relative_imports(tmp_path):
+    project = [
+        {"path": "src/checks/__init__.py", "text": "ROOT_VALUE = 7\n"},
+        {"path": "src/checks/helpers.py", "text": "from . import ROOT_VALUE\nVALUE = ROOT_VALUE\n"},
+        {"path": "src/checks/nested/__init__.py", "text": ""},
+        {"path": "src/checks/nested/test_add.py", "text": "import unittest\nfrom ..helpers import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 7)\n"},
+        {"path": "loose/test-other.py", "text": "import unittest\nclass Loose(unittest.TestCase):\n def test_value(self): self.assertTrue(True)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project,
+                                   ["src/checks/nested/test_add.py", "loose/test-other.py"])
+    assert result.returncode == 0, result.stderr
+    assert "checks.nested.test_add.Check" in result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "Python test root: src" in result.stdout
+    assert "Python test root: loose" in result.stdout
+
+
+def test_python_duplicate_package_roots_isolate_deferred_imports_and_coverage(tmp_path):
+    project, paths = [], []
+    for root, value in (("one", 11), ("two", 22)):
+        path = root + "/tests/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": root + "/tests/__init__.py", "text": f"VALUE = {value}\n"},
+            {"path": root + "/tests/helpers.py", "text": "from . import VALUE\n"},
+            {"path": root + "/calculation.py", "text": f"VALUE = sum([{value}, 1])\n"},
+            {"path": path, "text": f'''import unittest
+from .helpers import VALUE
+class Check(unittest.TestCase):
+    def test_value(self):
+        from tests.helpers import VALUE as deferred
+        import calculation
+        self.assertEqual(VALUE, {value})
+        self.assertEqual(deferred, {value})
+        self.assertEqual(calculation.VALUE, {value + 1})
+'''},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    for root in ("one", "two"):
+        assert "Python test root: " + root in result.stdout
+        assert root + "/calculation.py executed lines: 1" in result.stdout
+        assert root + "/tests/__init__.py executed lines: 1" in result.stdout
+    assert "test_value.py executed lines:" not in result.stdout
+
+
+@pytest.mark.parametrize("base", ["", "src/"])
+def test_python_namespace_packages_support_relative_and_absolute_imports(tmp_path, base):
+    project = [
+        {"path": base + "acme/helpers.py", "text": "VALUE = sum([4, 5])\n"},
+        {"path": base + "acme/tests/test_value.py", "text": '''import unittest
+from ..helpers import VALUE
+class Check(unittest.TestCase):
+    def test_namespace(self):
+        from acme.helpers import VALUE as deferred
+        self.assertEqual((VALUE, deferred), (9, 9))
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "acme/tests/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "acme.tests.test_value.Check" in result.stderr
+    assert base + "acme/helpers.py executed lines: 1" in result.stdout
+    assert "test_value.py executed lines:" not in result.stdout
+
+
+def test_python_duplicate_namespace_roots_remain_isolated(tmp_path):
+    project, paths = [], []
+    for base, value in (("one/src/", 11), ("two/src/", 22)):
+        path = base + "acme/tests/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": base + "acme/helpers.py", "text": f"VALUE = {value}\n"},
+            {"path": path, "text": f'''import unittest
+from ..helpers import VALUE
+class Check(unittest.TestCase):
+    def test_namespace(self):
+        from acme.helpers import VALUE as deferred
+        self.assertEqual((VALUE, deferred), ({value}, {value}))
+'''},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    for base in ("one/src/", "two/src/"):
+        assert "Python test root: " + base.rstrip("/") in result.stdout
+        assert base + "acme/helpers.py executed lines: 1" in result.stdout
+
+
+def test_python_selected_src_initializer_shares_namespace_import_root(tmp_path):
+    project = [
+        {"path": "src/acme/__init__.py", "text": "import unittest\nprint('SYNTHETIC_PACKAGE_INIT')\nVALUE = 7\nclass InitCheck(unittest.TestCase):\n def test_init(self): self.assertEqual(VALUE, 7)\n"},
+        {"path": "src/acme/tests/test_value.py", "text": "import unittest\nfrom .. import VALUE\nclass Check(unittest.TestCase):\n def test_child(self): self.assertEqual(VALUE, 7)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["src/acme/__init__.py", "src/acme/tests/test_value.py"])
+    assert result.returncode == 0, result.stderr
+    assert "Ran 2 tests" in result.stderr
+    assert result.stdout.count("SYNTHETIC_PACKAGE_INIT") == 1
+    assert "Python test root:" not in result.stdout
+
+
+def test_python_nonidentifier_path_keeps_standalone_fallback(tmp_path):
+    base = "not a package/tests-with-dash/"
+    project = [
+        {"path": base + "helper.py", "text": "VALUE = 7\n"},
+        {"path": base + "test-value.py", "text": "import unittest\nfrom helper import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 7)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "test-value.py"])
+    assert result.returncode == 0, result.stderr
+    assert "margin_student_test_0.Check" in result.stderr
+
+
+@pytest.mark.parametrize("source_root", ["", "src/"])
+def test_python_standalone_keeps_sibling_and_absolute_imports(tmp_path, source_root):
+    base = source_root + "loose/"
+    project = [
+        {"path": base + "helper.py", "text": "VALUE = 7\n"},
+        {"path": source_root + "acme/shared.py", "text": "ADDEND = 6\n"},
+        {"path": base + "test_value.py", "text": "import unittest\nfrom helper import VALUE\nfrom acme.shared import ADDEND\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE + ADDEND, 13)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "margin_student_test_0.Check" in result.stderr
+    assert base + "helper.py executed lines: 1" in result.stdout
+
+
+def test_python_standalone_roots_isolate_same_named_helpers(tmp_path):
+    project, paths = [], []
+    for root, value in (("one", 11), ("two", 22)):
+        path = root + "/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": root + "/helper.py", "text": f"VALUE = {value}\n"},
+            {"path": path, "text": f"import unittest\nfrom helper import VALUE\nclass Check(unittest.TestCase):\n def test_value(self):\n  import helper\n  self.assertEqual((VALUE, helper.VALUE), ({value}, {value}))\n"},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "Python test root: one" in result.stdout and "Python test root: two" in result.stdout
+
+
+def test_python_namespace_import_error_is_not_retried(tmp_path):
+    path = "src/acme/tests/test_value.py"
+    project = [{"path": path, "text": "print('SYNTHETIC_IMPORT_ONCE', flush=True)\nfrom ..missing import VALUE\n"}]
+    result = _run_synthetic_python(tmp_path, project, [path])
+    assert result.returncode != 0
+    assert result.stdout.count("SYNTHETIC_IMPORT_ONCE") == 1
+    assert "ModuleNotFoundError" in result.stderr
+
+
+@pytest.mark.parametrize("first_test", [
+    "import unittest\nclass Check(unittest.TestCase):\n def test_fails(self): self.fail('synthetic failure')\n",
+    "# No test cases in this selected file.\n",
+])
+def test_python_root_failure_does_not_skip_later_roots(tmp_path, first_test):
+    project = [
+        {"path": "one/tests/__init__.py", "text": ""},
+        {"path": "one/tests/test_first.py", "text": first_test},
+        {"path": "two/tests/__init__.py", "text": ""},
+        {"path": "two/tests/test_second.py", "text": "import unittest\nclass Check(unittest.TestCase):\n def test_later(self): self.assertTrue(True)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project,
+                                   ["one/tests/test_first.py", "two/tests/test_second.py"])
+    assert result.returncode != 0
+    assert "test_later (tests.test_second.Check.test_later) ... ok" in result.stderr
+    assert "Python test root: two" in result.stdout
+
+
+def test_python_coverage_includes_import_time_source_and_package_initialization(tmp_path):
+    project = [
+        {"path": "checks/__init__.py", "text": "INITIALIZED = True\n"},
+        {"path": "constant.py", "text": "VALUE = sum([2, 3])\n"},
+        {"path": "checks/test_constant.py", "text": "import unittest\nfrom constant import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 5)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["checks/test_constant.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "constant.py executed lines: 1" in result.stdout
+    assert "checks/__init__.py executed lines: 1" in result.stdout
+    assert "test_constant.py executed lines:" not in result.stdout
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+def test_python_package_named_trace_does_not_collide_with_coverage_helper(tmp_path, coverage):
+    project = [
+        {"path": "trace/__init__.py", "text": "VALUE = sum([3, 4])\n"},
+        {"path": "trace/test_value.py", "text": "import unittest\nfrom . import VALUE\nclass Check(unittest.TestCase):\n def test_value(self):\n  import trace\n  self.assertEqual((VALUE, trace.VALUE), (7, 7))\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["trace/test_value.py"], coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "trace.test_value.Check" in result.stderr
+    if coverage:
+        assert "trace/__init__.py executed lines: 1" in result.stdout
+        assert "trace/test_value.py executed lines:" not in result.stdout
+    else:
+        assert "Local Python coverage" not in result.stdout
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_python_coverage_normalizes_native_trace_paths(separator, capsys):
+    shell = student_tests._script("python", files(), ["test_add.py"], True)
+    code = shell.split("<<'MARGIN_PYTHON'\n", 1)[1].rsplit("MARGIN_PYTHON\n", 1)[0]
+    root = "C:/work/project" if separator == "\\" else "/work/project"
+    tree = ast.parse(code.replace("/work/project", root))
+    coverage = [node for node in tree.body if isinstance(node, ast.If)][-1]
+    counts = {(path.replace("/", separator), line): 1 for path, line in [
+        (root + "/add.py", 1), (root + "/add.py", 3),
+        (root + "/test_add.py", 1), (root + "-outside/other.py", 5),
+    ]}
+    tracer = SimpleNamespace(runfunc=lambda run: run(), results=lambda: SimpleNamespace(counts=counts))
+    namespace = {"os": SimpleNamespace(sep=separator), "EXCLUDED_PATHS": [root + "/test_add.py"],
+                 "_coverage_trace": SimpleNamespace(Trace=lambda **kwargs: tracer), "run_selected_tests": lambda: None}
+    exec(compile(ast.Module(body=coverage.body, type_ignores=[]), "<synthetic-coverage>", "exec"), namespace)
+    output = capsys.readouterr().out
+    assert "add.py executed lines: 1, 3" in output
+    assert "test_add.py executed lines:" not in output
+    assert "other.py" not in output
+
+
+def test_java_unicode_names_and_project_relative_fixtures():
+    import shlex
+    project = [{"path": "src/école/ÉquationTest.java", "text": '''
+/* package fake; */
+@Deprecated
+package école /* comment */ . essais;
+public class ÉquationTest {}
+'''}]
+    script = student_tests._script("java", project, [project[0]["path"]], True)
+    assert script.startswith("cd /work/project || exit $?\n")
+    assert "LANG=C.UTF-8 LC_ALL=C.UTF-8" in script
+    assert "-encoding UTF-8" in script
+    assert "--select-class " + shlex.quote("école.essais.ÉquationTest") in script
+    assert shlex.quote("/work/coverage-classes/école/essais/ÉquationTest.class") in script
+
+
+@pytest.mark.parametrize("name", ["ÉquationTest", "変数Test", "\u2160Test", "$Check", "\u203fCheck", "A\u0301Test"])
+def test_java_identifier_categories(name):
+    assert student_tests._java_identifier(name)
+
+
+@pytest.mark.parametrize("name", ["9Test", "a-b", "x/y", "x;exit", "\u0301Test"])
+def test_java_invalid_identifiers(name):
+    assert not student_tests._java_identifier(name)
+
+
+def test_java_escaped_package_and_literal_comments_do_not_confuse_discovery():
+    source = r'''/* package wrong; */ @Mark("package fake; \" quote")
+    p\u0061ckage \u00e9cole.essais;
+    class Test { String x = "package other;"; }
+    '''
+    assert student_tests._java_package(source) == "école.essais"
+    assert student_tests._java_package('class Test { String x = "package other;"; }') == ""
+    assert student_tests._java_unicode(r"\\u0061") == r"\\u0061"
+    assert student_tests._java_unicode(r"\uD835\uDC9CTest") == "𝒜Test"

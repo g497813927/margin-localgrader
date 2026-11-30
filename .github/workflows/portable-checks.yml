@@ -57,6 +57,10 @@ jobs:
           tests/test_code_projects.py
           tests/test_lint.py
           tests/test_linter_setup.py
+          tests/test_student_tests.py
+          tests/test_java_builds.py
+          tests/test_student_setup.py
+          tests/test_coverage_reports.py
       - name: Test browser workflow with synthetic fixtures
         run: node tests/frontend.cjs
 

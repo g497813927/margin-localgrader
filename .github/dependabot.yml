@@ -28,6 +28,19 @@ updates:
     directories:
       - /runtimes/lint-python
       - /runtimes/lint-node
+      - /runtimes/student-java
+      - /runtimes/student-maven
+      - /runtimes/student-gradle
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: maven
+    directory: /runtimes/student-maven
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: gradle
+    directory: /runtimes/student-gradle
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

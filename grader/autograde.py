@@ -65,6 +65,7 @@ RUNTIMES = (
             '#!/bin/sh\nset -eu\n# The source is compiled as /work/program before these tests run.\n# Replace inputs and expected outputs for your assignment.\nactual="$(printf "2 3\\n" | /work/program)"\ntest "$actual" = "5"\nactual="$(printf "%s\\n" "-2 2" | /work/program)"\ntest "$actual" = "0"\nprintf "2 checks passed\\n"\n'),
 )
 _BY_ID = {runtime.id: runtime for runtime in RUNTIMES}
+_BUILD_IMAGES = {"maven": "margin-student-maven:1", "gradle": "margin-student-gradle:1"}
 _LINT_IMAGES = {"python": "margin-lint-python:1", "node": "margin-lint-node:1"}
 _LINT_LABELS = {"python": "Ruff", "node": "ESLint", "java": "Java compiler warnings",
                 "c": "C compiler warnings", "cpp": "C++ compiler warnings"}
@@ -295,7 +296,12 @@ def get_runtimes():
              "source_filename": item.source_filename, "test_template": item.test_template,
              "project_test_template": _project_template(item), "extensions": list(item.extensions),
              "installed": False, "lint_image": _lint_runtime(item).image,
-             "lint_installed": False, "lint_label": _LINT_LABELS[item.id]} for item in RUNTIMES]
+             "lint_installed": False, "lint_label": _LINT_LABELS[item.id],
+             "student_tests_installed": False, "student_coverage_supported": item.id in {"python", "node", "java"}} for item in RUNTIMES]
+    for row in rows:
+        if row["id"] == "java":
+            row["build_runners"] = [{"id": name, "label": name.title(), "image": image, "installed": False}
+                                    for name, image in _BUILD_IMAGES.items()]
     result = {"available": False, "message": "", "runtimes": rows}
     try:
         with tempfile.TemporaryDirectory(prefix="margin-docker-client-") as config:
@@ -310,6 +316,12 @@ def get_runtimes():
                 if lint_runtime.image not in images:
                     images[lint_runtime.image] = _image(base, lint_runtime)
                 row["lint_installed"] = images[lint_runtime.image] is not None
+                student_runtime = replace(runtime, image="margin-student-java:1") if runtime.id == "java" else runtime
+                if student_runtime.image not in images:
+                    images[student_runtime.image] = _image(base, student_runtime)
+                row["student_tests_installed"] = images[student_runtime.image] is not None
+                for build in row.get("build_runners", []):
+                    build["installed"] = _image(base, replace(runtime, image=build["image"])) is not None
             result["available"] = True
             result["message"] = "Local Docker is ready. Only installed images can run; Margin never pulls images automatically."
     except (AutogradeError, ProjectError) as exc:
@@ -317,7 +329,7 @@ def get_runtimes():
     return result
 
 
-def _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files=None, *, diagnostics=False):
+def _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files=None, *, diagnostics=False, java_build=False):
     if not isinstance(runtime_id, str) or runtime_id not in _BY_ID:
         raise AutogradeError("Select one of the supported local runtimes.")
     runtime = _BY_ID[runtime_id]
@@ -342,8 +354,9 @@ def _validate(runtime_id, source_filename, source_code, test_code, timeout_secon
             value.encode("utf-8", errors="strict")
         except UnicodeError:
             raise AutogradeError("Source and tests must contain valid UTF-8 text.") from None
-    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 30:
-        raise AutogradeError("The test timeout must be a whole number from 1 to 30 seconds.")
+    limit = 120 if java_build else 30
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= limit:
+        raise AutogradeError(f"The test timeout must be a whole number from 1 to {limit} seconds.")
     return runtime
 
 
@@ -355,7 +368,7 @@ def _archive(runtime, source_filename, source_code, test_code, project_files=Non
         members.append(("margin-lint.sh", _lint_script(runtime, source_filename, project_files)))
     else:
         members.append((runtime.test_filename, test_code))
-    if not diagnostics and project_files is not None and runtime.id == "java":
+    if not diagnostics and project_files is not None and runtime.id == "java" and runtime.test_filename == "Tests.java":
         sources = ["/work/project/" + file["path"] for file in project_files if file["path"].endswith(".java")]
         command = "javac -J-Xmx256m -J-XX:ActiveProcessorCount=1 -d /work " + " ".join(shlex.quote(path) for path in sources)
         command += " /work/Tests.java && exec java -Xmx256m -XX:ActiveProcessorCount=1 -cp /work Tests\n"
@@ -369,16 +382,17 @@ def _archive(runtime, source_filename, source_code, test_code, project_files=Non
     return output.getvalue()
 
 
-def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None, *, diagnostics=False, completion_marker=None):
+def _command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files=None, *, diagnostics=False, completion_marker=None, command_override=None, java_build=False):
     source_path = source_filename if project_files is None else "project/" + source_filename
-    runtime_command = "exec /bin/sh /work/margin-lint.sh" if diagnostics else (runtime.command if project_files is None else _project_command(runtime))
+    runtime_command = command_override or ("exec /bin/sh /work/margin-lint.sh" if diagnostics else (runtime.command if project_files is None else _project_command(runtime)))
     command = [*base, "run", "--rm", "--pull=never", "--name", name,
             "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--user=65534:65534", "--pids-limit=64", "--memory=512m", "--memory-swap=512m", "--cpus=1",
-            "--ulimit", f"cpu={timeout_seconds}:{timeout_seconds + 1}", "--ulimit", "fsize=16777216:16777216",
-            "--ulimit", "nofile=128:128", "--ulimit", "core=0:0", "--ipc=private",
-            "--tmpfs", "/work:rw,exec,nosuid,nodev,size=64m,uid=65534,gid=65534,mode=0700",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,uid=65534,gid=65534,mode=0700",
+            "--user=65534:65534", "--pids-limit=128" if java_build else "--pids-limit=64",
+            "--memory=1g" if java_build else "--memory=512m", "--memory-swap=1g" if java_build else "--memory-swap=512m", "--cpus=1",
+            "--ulimit", f"cpu={timeout_seconds}:{timeout_seconds + 1}", "--ulimit", "fsize=67108864:67108864" if java_build else "fsize=16777216:16777216",
+            "--ulimit", "nofile=1024:1024" if java_build else "nofile=128:128", "--ulimit", "core=0:0", "--ipc=private",
+            "--tmpfs", f"/work:rw,exec,nosuid,nodev,size={'256m' if java_build else '64m'},uid=65534,gid=65534,mode=0700",
+            "--tmpfs", f"/tmp:rw,noexec,nosuid,nodev,size={'64m' if java_build else '16m'},uid=65534,gid=65534,mode=0700",
             "--workdir=/work", "--log-driver=none", "--restart=no", "--no-healthcheck",
             "--entrypoint=/usr/bin/env", "-i", image_id,
             "-i", "PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -447,7 +461,7 @@ def _text(value):
     return "".join(ch for ch in value if ch in "\n\r\t" or ord(ch) >= 32 and ord(ch) != 127)
 
 
-def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15, project_files=None, *, diagnostics=False):
+def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15, project_files=None, *, diagnostics=False, student_script=None, student_image=None, java_build=False):
     result = {"runtime_id": runtime_id, "status": "error", "exit_code": None, "stdout": "", "stderr": "",
               "timed_out": False, "truncated": False, "advisory_only": True,
               "message": "Tests have not run. Model and instructor scores are unchanged."}
@@ -455,9 +469,16 @@ def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15
         if project_files is not None:
             project_files = validate_project_files(project_files)
             source_filename = normalize_path(source_filename)
-        runtime = _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files, diagnostics=diagnostics)
+        if java_build and (runtime_id != "java" or student_script is None or project_files is None
+                           or student_image not in _BUILD_IMAGES.values() or diagnostics):
+            raise AutogradeError("Invalid Java build runtime configuration.")
+        runtime = _validate(runtime_id, source_filename, source_code, test_code, timeout_seconds, project_files,
+                            diagnostics=diagnostics, java_build=java_build)
         if diagnostics:
             runtime = _lint_runtime(runtime)
+        if student_script is not None:
+            runtime = replace(runtime, test_filename="margin-student.sh", image=student_image or runtime.image)
+            test_code = student_script
         payload = _archive(runtime, source_filename, source_code, test_code, project_files, diagnostics=diagnostics)
         with tempfile.TemporaryDirectory(prefix="margin-docker-client-") as config:
             base = _base(config)
@@ -471,7 +492,7 @@ def _run(runtime_id, source_filename, source_code, test_code, timeout_seconds=15
             clean = False
             started = time.monotonic()
             try:
-                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files, diagnostics=diagnostics, completion_marker=completion_marker),
+                output = _capture(_command(base, runtime, image_id, name, source_filename, timeout_seconds, project_files, diagnostics=diagnostics, completion_marker=completion_marker, command_override="exec /bin/sh /work/margin-student.sh" if student_script is not None else None, java_build=java_build),
                                   timeout=timeout_seconds + 3, data=payload)
                 run_elapsed = time.monotonic() - started
             finally:

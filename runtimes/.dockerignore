@@ -1,0 +1,17 @@
+# Shared Maven/Gradle setup context: deny everything except reviewed inputs.
+# Keep these exceptions as exact file paths; add new trusted inputs deliberately.
+**
+!student-build-tools/BuildReport.java
+!student-build-tools/seed-src/main/java/SeedMath.java
+!student-build-tools/seed-src/test/java/ClassicTest.java
+!student-build-tools/seed-src/test/java/LegacyTest.java
+!student-build-tools/seed-src/test/java/ModernTest.java
+!student-maven/Dockerfile
+!student-maven/pom.xml
+!student-maven/pom-defaults.xml
+!student-gradle/Dockerfile
+!student-gradle/build.gradle
+!student-gradle/settings.gradle
+!student-gradle/gradle.properties
+!student-gradle/kotlin-seed/build.gradle.kts
+!student-gradle/kotlin-seed/settings.gradle.kts

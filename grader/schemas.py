@@ -123,6 +123,29 @@ class AutogradeRequest(StrictModel):
     project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
 
 
+class StudentTestsRequest(StrictModel):
+    runtime_id: Literal["python", "node", "java", "c", "cpp"]
+    project_files: list[ProjectFile] = Field(min_length=1, max_length=200)
+    test_paths: list[str] = Field(max_length=100)
+    timeout_seconds: int = Field(default=15, ge=1, le=120, strict=True)
+    collect_coverage: bool = Field(default=False, strict=True)
+    java_runner: Literal["junit", "maven", "gradle"] = "junit"
+    build_root: str = Field(default=".", min_length=1, max_length=240)
+
+    @model_validator(mode="after")
+    def matching_test_runner(self):
+        if self.java_runner == "junit":
+            if not self.test_paths or self.timeout_seconds > 30 or self.build_root != ".":
+                raise ValueError("Direct student tests require selected files, at most 30 seconds, and no build root.")
+        elif self.runtime_id != "java" or self.test_paths:
+            raise ValueError("Maven and Gradle require Java and run the standard test task.")
+        return self
+
+
+class CoverageReportRequest(StrictModel):
+    project_files: list[ProjectFile] = Field(min_length=1, max_length=200)
+
+
 class GradeRequest(StrictModel):
     rubric: Rubric
     settings: Settings
