@@ -1,4 +1,4 @@
-FROM eclipse-temurin:21-jdk-jammy
+FROM eclipse-temurin:25-jdk-jammy
 ARG GRADLE_VERSION=9.9.3
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 # Reviewed official release digest; update the version and this pin together.
