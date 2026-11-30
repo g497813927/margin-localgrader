@@ -1,5 +1,7 @@
 """Explicit student tests, executed only through the existing offline sandbox."""
+import ast
 from pathlib import PurePosixPath
+import keyword
 import re
 import shlex
 import unicodedata
@@ -106,6 +108,44 @@ def _java_package(text):
     return ""
 
 
+def _python_import_context(path, known, text):
+    """Infer conventional roots without executing or retrying submitted imports."""
+    file = PurePosixPath(path)
+
+    def namespace(base):
+        parts = file.relative_to(base).with_suffix("").parts
+        initializer = parts[-1] == "__init__"
+        if initializer:
+            parts = parts[:-1]
+        if parts and (initializer or len(parts) > 1) and all(part.isidentifier() and not keyword.iskeyword(part) for part in parts):
+            return str(base), str(base), ".".join(parts)
+        return None
+
+    # A src directory is an import base, unless it is itself an explicit package.
+    source = next((parent for parent in file.parents
+                   if parent.name == "src" and str(parent / "__init__.py") not in known), None)
+    parent = file.parent
+    while parent != PurePosixPath(".") and str(parent / "__init__.py") in known:
+        parent = parent.parent
+    if source is not None and any(str(ancestor / "__init__.py") in known for ancestor in file.parents):
+        context = namespace(source)
+        if context is not None:
+            return context
+    if parent != file.parent:
+        return str(parent), None, None  # Preserve the traditional package loader.
+    base = source or PurePosixPath(".")
+    try:
+        relative = any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(ast.parse(text)))
+    except (SyntaxError, ValueError, RecursionError):
+        relative = False  # The real loader will report invalid Python normally.
+    if relative:
+        context = namespace(base)
+        if context is not None:
+            return context
+    # A plain standalone file keeps its directory first for sibling imports.
+    return str(file.parent), str(base), None
+
+
 def _script(runtime_id, files, paths, coverage):
     quote = shlex.quote
     root = "/work/project/"
@@ -113,17 +153,22 @@ def _script(runtime_id, files, paths, coverage):
     if runtime_id == "python":
         # Distinct source roots may contain identically named packages. Keep
         # their module caches isolated, including imports deferred until a test.
-        known = {file["path"] for file in files}
-        groups = {}
+        known = {file["path"]: file["text"] for file in files}
+        groups, contexts = {}, {}
         for path in paths:
-            parent = PurePosixPath(path).parent
-            while parent != PurePosixPath(".") and str(parent / "__init__.py") in known:
-                parent = parent.parent
-            groups.setdefault(str(parent), []).append(root + path)
+            parent, base, module = _python_import_context(path, known, known[path])
+            groups.setdefault(parent, []).append(root + path)
+            if base is not None:
+                contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
         worker = '''import importlib, importlib.util, os, sys, unittest, trace
 sys.path.insert(0, "/work/project")
 
 def load_selected(path, index):
+    context = IMPORT_CONTEXTS.get(path)
+    if context is not None:
+        sys.path.insert(0, context[0])
+        if context[1] is not None:
+            return importlib.import_module(context[1])
     directory = os.path.dirname(path)
     name = os.path.splitext(os.path.basename(path))[0]
     parts = [] if name == "__init__" else [name]
@@ -166,7 +211,7 @@ else:
 raise SystemExit(0 if result.wasSuccessful() else 1)
 '''
         all_paths = [root + path for path in paths]
-        header = "COVERAGE = " + repr(coverage) + "\n"
+        header = "COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts) + "\n"
         if len(groups) == 1:
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:

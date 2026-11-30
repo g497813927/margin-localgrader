@@ -152,6 +152,109 @@ class Check(unittest.TestCase):
     assert "test_value.py executed lines:" not in result.stdout
 
 
+@pytest.mark.parametrize("base", ["", "src/"])
+def test_python_namespace_packages_support_relative_and_absolute_imports(tmp_path, base):
+    project = [
+        {"path": base + "acme/helpers.py", "text": "VALUE = sum([4, 5])\n"},
+        {"path": base + "acme/tests/test_value.py", "text": '''import unittest
+from ..helpers import VALUE
+class Check(unittest.TestCase):
+    def test_namespace(self):
+        from acme.helpers import VALUE as deferred
+        self.assertEqual((VALUE, deferred), (9, 9))
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "acme/tests/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "acme.tests.test_value.Check" in result.stderr
+    assert base + "acme/helpers.py executed lines: 1" in result.stdout
+    assert "test_value.py executed lines:" not in result.stdout
+
+
+def test_python_duplicate_namespace_roots_remain_isolated(tmp_path):
+    project, paths = [], []
+    for base, value in (("one/src/", 11), ("two/src/", 22)):
+        path = base + "acme/tests/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": base + "acme/helpers.py", "text": f"VALUE = {value}\n"},
+            {"path": path, "text": f'''import unittest
+from ..helpers import VALUE
+class Check(unittest.TestCase):
+    def test_namespace(self):
+        from acme.helpers import VALUE as deferred
+        self.assertEqual((VALUE, deferred), ({value}, {value}))
+'''},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    for base in ("one/src/", "two/src/"):
+        assert "Python test root: " + base.rstrip("/") in result.stdout
+        assert base + "acme/helpers.py executed lines: 1" in result.stdout
+
+
+def test_python_selected_src_initializer_shares_namespace_import_root(tmp_path):
+    project = [
+        {"path": "src/acme/__init__.py", "text": "import unittest\nprint('SYNTHETIC_PACKAGE_INIT')\nVALUE = 7\nclass InitCheck(unittest.TestCase):\n def test_init(self): self.assertEqual(VALUE, 7)\n"},
+        {"path": "src/acme/tests/test_value.py", "text": "import unittest\nfrom .. import VALUE\nclass Check(unittest.TestCase):\n def test_child(self): self.assertEqual(VALUE, 7)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["src/acme/__init__.py", "src/acme/tests/test_value.py"])
+    assert result.returncode == 0, result.stderr
+    assert "Ran 2 tests" in result.stderr
+    assert result.stdout.count("SYNTHETIC_PACKAGE_INIT") == 1
+    assert "Python test root:" not in result.stdout
+
+
+def test_python_nonidentifier_path_keeps_standalone_fallback(tmp_path):
+    base = "not a package/tests-with-dash/"
+    project = [
+        {"path": base + "helper.py", "text": "VALUE = 7\n"},
+        {"path": base + "test-value.py", "text": "import unittest\nfrom helper import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 7)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "test-value.py"])
+    assert result.returncode == 0, result.stderr
+    assert "margin_student_test_0.Check" in result.stderr
+
+
+@pytest.mark.parametrize("source_root", ["", "src/"])
+def test_python_standalone_keeps_sibling_and_absolute_imports(tmp_path, source_root):
+    base = source_root + "loose/"
+    project = [
+        {"path": base + "helper.py", "text": "VALUE = 7\n"},
+        {"path": source_root + "acme/shared.py", "text": "ADDEND = 6\n"},
+        {"path": base + "test_value.py", "text": "import unittest\nfrom helper import VALUE\nfrom acme.shared import ADDEND\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE + ADDEND, 13)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [base + "test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "margin_student_test_0.Check" in result.stderr
+    assert base + "helper.py executed lines: 1" in result.stdout
+
+
+def test_python_standalone_roots_isolate_same_named_helpers(tmp_path):
+    project, paths = [], []
+    for root, value in (("one", 11), ("two", 22)):
+        path = root + "/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": root + "/helper.py", "text": f"VALUE = {value}\n"},
+            {"path": path, "text": f"import unittest\nfrom helper import VALUE\nclass Check(unittest.TestCase):\n def test_value(self):\n  import helper\n  self.assertEqual((VALUE, helper.VALUE), ({value}, {value}))\n"},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "Python test root: one" in result.stdout and "Python test root: two" in result.stdout
+
+
+def test_python_namespace_import_error_is_not_retried(tmp_path):
+    path = "src/acme/tests/test_value.py"
+    project = [{"path": path, "text": "print('SYNTHETIC_IMPORT_ONCE', flush=True)\nfrom ..missing import VALUE\n"}]
+    result = _run_synthetic_python(tmp_path, project, [path])
+    assert result.returncode != 0
+    assert result.stdout.count("SYNTHETIC_IMPORT_ONCE") == 1
+    assert "ModuleNotFoundError" in result.stderr
+
+
 @pytest.mark.parametrize("first_test", [
     "import unittest\nclass Check(unittest.TestCase):\n def test_fails(self): self.fail('synthetic failure')\n",
     "# No test cases in this selected file.\n",
