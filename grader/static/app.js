@@ -135,6 +135,8 @@
     }
   }
 
+  const codeLineBreaks = (path) => /\.(?:[cm]?js|jsx|tsx?)$/i.test(path) ? /\r\n|[\r\n\u2028\u2029]/g : /\r\n|[\r\n]/g;
+
   function paintCodePreview(path, text, prefix) {
     const extension = path.split(".").pop().toLowerCase();
     const language = { py: "Python", java: "Java", c: "C", h: "C/C++", cpp: "C++", cc: "C++", cxx: "C++", hpp: "C++", js: "JavaScript", cjs: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", sql: "SQL", json: "JSON" }[extension];
@@ -142,16 +144,16 @@
     $(`${prefix}-language`).textContent = language ? `${language} · read-only` : "Plain text · read-only";
     if (!text) { preview.textContent = "(Empty file)"; return; }
     // Keep large files complete while bounding highlighting work and DOM nodes.
-    if (text.length > 100000 || (text.match(/\r\n|\n|\r/g) || []).length > 3000) {
+    if (text.length > 100000 || (text.match(codeLineBreaks(path)) || []).length > 3000) {
       preview.textContent = text; $(`${prefix}-language`).textContent = "Plain text · large file · read-only"; return;
     }
     let lineNumber = 1, line = node("span", "code-line"), tokens = 0;
     line.setAttribute("data-line", lineNumber); preview.append(line);
     const append = (value, className = "") => {
-      for (const part of value.split(/(\r\n|\n|\r)/)) {
+      for (const part of value.split(new RegExp(`(${codeLineBreaks(path).source})`))) {
         if (!part) continue;
         line.append(node("span", className, part));
-        if (/^(\r\n|\n|\r)$/.test(part)) { line = node("span", "code-line"); line.setAttribute("data-line", ++lineNumber); preview.append(line); }
+        if (new RegExp(`^(?:${codeLineBreaks(path).source})$`).test(part)) { line = node("span", "code-line"); line.setAttribute("data-line", ++lineNumber); preview.append(line); }
       }
     };
     if (!language) { append(text); return; }
@@ -178,7 +180,7 @@
     if (!target) {
       // Large-file fallback: keep all source, adding only three bounded spans.
       let line = 1, start = 0, end = text.length;
-      for (const match of text.matchAll(/\r\n|\n|\r/g)) {
+      for (const match of text.matchAll(codeLineBreaks(path))) {
         if (line === options.line) { end = match.index + match[0].length; break; }
         line += 1; start = match.index + match[0].length;
       }
@@ -195,7 +197,7 @@
     const projectMode = Array.isArray(payload.project_files);
     const files = projectMode ? payload.project_files : [{ path: payload.source_filename, text: payload.source_code }];
     const byPath = new Map(files.map((file) => [file.path, file]));
-    const lineCounts = new Map(files.map((file) => [file.path, (file.text.match(/\r\n|\n|\r/g) || []).length + 1]));
+    const lineCounts = new Map(files.map((file) => [file.path, (file.text.match(codeLineBreaks(file.path)) || []).length + 1]));
     const resolvePath = (raw) => {
       raw = raw.trim();
       if (/[:\\\u0000-\u001f]/.test(raw) || raw.split("/").some((part) => part === ".." || part === ".")) return null;
@@ -218,10 +220,19 @@
       seen.add(key); findings.push({ path, line, column, message });
     };
     for (const output of [result.stdout, result.stderr]) {
-      let header = null;
+      let header = null, javaEchoLines = 0;
       for (const line of output.slice(0, 100000).split(/\r?\n/)) {
-        const located = line.match(/^(.+?):(\d+)(?::(\d+))?:\s*(.+)$/);
-        if (located) { add(resolvePath(located[1]), located[2], located[3], located[4]); continue; }
+        if (javaEchoLines > 0) { javaEchoLines -= 1; continue; }
+        // Submitted paths cannot contain colons. Split once instead of retrying
+        // a path/number pattern at every colon in untrusted echoed source.
+        const colon = line.indexOf(":");
+        const located = colon < 0 ? null : line.slice(colon + 1).match(/^(\d+)(?::(\d+))?:[ \t]*(.*)/);
+        if (located) {
+          if (payload.runtime_id === "java" && !line.startsWith("/work/")) continue;
+          add(resolvePath(line.slice(0, colon)), located[1], located[2], located[3]);
+          if (payload.runtime_id === "java") javaEchoLines = 2; // javac source echo and caret
+          continue;
+        }
         const stylish = line.match(/^\s*(\d+):(\d+)\s+(error|warning)\s+(.+)$/);
         if (stylish && header) { add(header, stylish[1], stylish[2], `${stylish[3]}: ${stylish[4]}`); continue; }
         header = resolvePath(line);

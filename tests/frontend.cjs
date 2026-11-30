@@ -1125,6 +1125,23 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     get('submission-text').value='new source';get('submission-text').listeners.get('input')();link.click();
     assert.equal(get('lint-source').hidden,true);assert.equal(get('lint-source-text').textContent,'');assert.equal(get('lint-findings').children.length,0);
   }
+  // JavaScript line separators count for ESLint and its viewer, not for Python.
+  for (const path of ['a.js','a.py']) {
+    const {test,get,pending}=setup();test.bindEvents();const source='one\u2028two\u2029three';
+    get('submission-text').value=source;get('submission-code').checked=true;get('autograde-runtime').value=path.endsWith('.js')?'node':'python';get('autograde-filename').value=path;get('autograde-timeout').value='15';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:get('autograde-runtime').value,lint_installed:true}];
+    const running=test.runLint();respond(pending(),{status:'failed',exit_code:1,stdout:path+':3:1: issue',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(get('lint-findings').children.length,path.endsWith('.js')?1:0);
+    if(path.endsWith('.js')){get('lint-findings').children[0].click();assert.equal(get('lint-source-text').textContent,source);assert.equal(get('lint-source-text').querySelectorAll('.code-target-line')[0].textContent,'three');}
+  }
+  {
+    const {test,get,pending}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    test.state.project.files=[{path:'Main.java',text:'class Main {}'},{path:'Other.java',text:'class Other {}'}];get('submission-text').value=JSON.stringify(test.state.project.files);get('autograde-entrypoint').value='Main.java';get('autograde-runtime').value='java';get('autograde-timeout').value='15';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',lint_installed:true}];
+    const running=test.runLint();const output='/work/project/Main.java:1: error: real issue\n/work/project/Other.java:1: error: echoed source\n^\nOther.java:1: error: bogus\n'+'x:1'.repeat(20000)+'\u2028';
+    respond(pending(),{status:'failed',exit_code:1,stdout:'',stderr:output,timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(get('lint-findings').children.length,1);assert.match(get('lint-findings').children[0].textContent,/Main.java:1/);assert.equal(get('lint-stderr').textContent,output);
+  }
   // Highlighting decorates inert text only; source evidence is preserved byte-for-byte.
   {
     const {test,get}=setup();const source='def hello():\r\n    return "<img src=x onerror=alert(1)>" # note\n';
