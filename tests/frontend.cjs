@@ -10,6 +10,7 @@ function setup() {
     set id(value) { this._id = value; elements.set(value, this); } get id() { return this._id; }
     set type(value) { if (this.tagName === 'select') throw new TypeError('HTMLSelectElement.type is read-only'); this._type = value; } get type() { return this.tagName === 'select' ? 'select-one' : this._type; }
     set textContent(value) { this._text = String(value); this.children = []; } get textContent() { return this._text + this.children.map(item => item.textContent).join(''); }
+    getAttribute(name) { return this.attributes?.[name] ?? null; }
     setAttribute(name,value) { (this.attributes ||= {})[name]=String(value); } removeAttribute(name) { delete (this.attributes ||= {})[name]; if (name === 'src') this.src = ''; } addEventListener(name, fn) { this.listeners.set(name, fn); }
     replaceChildren(...items) { this.children = items; } append(...items) { this.children.push(...items); }
     querySelectorAll(selector) { return this.children.flatMap(item => [(selector.startsWith('.') ? (item.className || '').split(' ').includes(selector.slice(1)) : item.tagName === selector) ? item : null, ...item.querySelectorAll(selector)]).filter(Boolean); }
@@ -1080,6 +1081,66 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const running=test.runLint();assert.deepEqual(JSON.parse(pending().options.body).project_files,files);
     respond(pending(),{status:'passed',exit_code:0,stdout:'',stderr:'',timed_out:false,truncated:false,advisory_only:false});await running;
     assert.equal(test.state.lint.result,null);assert.match(get('lint-status').textContent,/invalid code-check/);
+  }
+  // Local findings resolve exact source paths, preserve evidence, and never affect grades.
+  for (const example of [
+    {path:'src/a.py',runtime:'python',output:'project/src/a.py:2:3: F401 unused import',label:'Python'},
+    {path:'src/a.js',runtime:'node',output:'/work/project/src/a.js\n  2:3  warning  unused value  no-unused-vars',label:'JavaScript'},
+    {path:'src/A.java',runtime:'java',output:'/work/project/src/A.java:2: warning: unchecked conversion',label:'Java'},
+    {path:'src/a.cpp',runtime:'cpp',output:'/work/project/src/a.cpp:2:3: warning: unused variable',label:'C++'},
+  ]) {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    const source='first\r\nsecond <img src=x onerror=alert(1)>\r\nthird';
+    test.state.project.files=[{path:example.path,text:source},{path:'other/a.py',text:'different file'},{path:'project/'+example.path,text:'collision first\ncollision second'}];
+    get('submission-text').value=JSON.stringify(test.state.project.files);get('autograde-entrypoint').value=example.path;get('autograde-timeout').value='15';get('autograde-runtime').value=example.runtime;
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:example.runtime,label:example.label,installed:true,lint_installed:true}];
+    test.state.result=result;test.state.overrides={c:{points:7,note:'Do not change'}};
+    const before=JSON.stringify(test.exportResult());
+    const running=test.runLint();
+    // Unknown paths, traversal, URLs, ambiguous basenames and invalid lines remain raw text only.
+    const invalid='\n/work/project/../src/a.py:2:1: traversal\nhttps://example.com/a.py:2:1: url\na.py:1:1: ambiguous\n'+example.path+':9999:1: outside source\n'+example.path+':0:1: zero line';
+    const output=example.output+invalid;
+    respond(pending(),{status:'failed',exit_code:1,stdout:output,stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    const buttons=get('lint-findings').children;assert.equal(buttons.length,1);assert.equal(buttons[0].tagName,'button');assert.equal(buttons[0].type,'button');
+    buttons[0].click();assert.equal(requests.length,1,'Navigation makes no request');assert.equal(get('project-preview-name').textContent,example.path);
+    assert.equal(get('project-preview-text').textContent,source);assert.equal(get('project-preview-text').querySelectorAll('img').length,0);
+    assert.ok(get('project-preview-language').textContent.startsWith(example.label));
+    const highlighted=get('project-preview-text').querySelectorAll('.code-target-line');assert.equal(highlighted.length,1);assert.equal(highlighted[0].getAttribute('data-line'),'2');
+    assert.match(get('project-preview-issue').textContent,/unused|unchecked/);assert.equal(get('lint-stdout').textContent,output);
+    assert.equal(JSON.stringify(test.exportResult()),before,'Viewing issues cannot alter grade exports');
+    test.clearSubmission();buttons[0].click();assert.equal(get('project-preview-text').textContent,'','Old links cannot reopen previous student source');assert.equal(get('lint-findings').children.length,0);
+  }
+  {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();
+    const source='import os\r\n'+'# filler\r\n'.repeat(12000)+'bad = "<script>literal</script>"\r\n';
+    get('submission-text').value=source;get('submission-code').checked=true;get('autograde-runtime').value='python';get('autograde-filename').value='main.py';get('autograde-timeout').value='15';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'python',label:'Python',installed:true,lint_installed:true}];test.state.result=result;
+    const before=JSON.stringify(test.exportResult()),running=test.runLint();
+    respond(pending(),{status:'failed',exit_code:1,stdout:'/work/main.py:12002:1: F841 unused value <img>',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    const link=get('lint-findings').children[0];assert.ok(link);link.click();
+    assert.equal(get('lint-source').hidden,false);assert.equal(get('lint-source-name').textContent,'main.py');
+    assert.equal(get('lint-source-text').textContent,source);assert.equal(get('lint-source-text').children.length,3,'Large source keeps bounded DOM nodes');
+    assert.equal(get('lint-source-text').querySelectorAll('.code-target-line')[0].getAttribute('data-line'),'12002');assert.equal(get('lint-source-text').querySelectorAll('script').length,0);
+    assert.equal(JSON.stringify(test.exportResult()),before);assert.equal(requests.length,1);
+    get('submission-text').value='new source';get('submission-text').listeners.get('input')();link.click();
+    assert.equal(get('lint-source').hidden,true);assert.equal(get('lint-source-text').textContent,'');assert.equal(get('lint-findings').children.length,0);
+  }
+  // JavaScript line separators count for ESLint and its viewer, not for Python.
+  for (const path of ['a.js','a.py']) {
+    const {test,get,pending}=setup();test.bindEvents();const source='one\u2028two\u2029three';
+    get('submission-text').value=source;get('submission-code').checked=true;get('autograde-runtime').value=path.endsWith('.js')?'node':'python';get('autograde-filename').value=path;get('autograde-timeout').value='15';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:get('autograde-runtime').value,lint_installed:true}];
+    const running=test.runLint();respond(pending(),{status:'failed',exit_code:1,stdout:path+':3:1: issue',stderr:'',timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(get('lint-findings').children.length,path.endsWith('.js')?1:0);
+    if(path.endsWith('.js')){get('lint-findings').children[0].click();assert.equal(get('lint-source-text').textContent,source);assert.equal(get('lint-source-text').querySelectorAll('.code-target-line')[0].textContent,'three');}
+  }
+  {
+    const {test,get,pending}=setup();test.bindEvents();test.selectSubmissionMode('project');
+    test.state.project.files=[{path:'Main.java',text:'class Main {}'},{path:'Other.java',text:'class Other {}'}];get('submission-text').value=JSON.stringify(test.state.project.files);get('autograde-entrypoint').value='Main.java';get('autograde-runtime').value='java';get('autograde-timeout').value='15';
+    test.state.autograde.available=true;test.state.autograde.runtimes=[{id:'java',lint_installed:true}];
+    const running=test.runLint();const output='/work/project/Main.java:1: error: real issue\n/work/project/Other.java:1: error: echoed source\n^\nOther.java:1: error: bogus\n'+'x:1'.repeat(20000)+'\u2028';
+    respond(pending(),{status:'failed',exit_code:1,stdout:'',stderr:output,timed_out:false,truncated:false,advisory_only:true});await running;
+    assert.equal(get('lint-findings').children.length,1);assert.match(get('lint-findings').children[0].textContent,/Main.java:1/);assert.equal(get('lint-stderr').textContent,output);
   }
   // Highlighting decorates inert text only; source evidence is preserved byte-for-byte.
   {
