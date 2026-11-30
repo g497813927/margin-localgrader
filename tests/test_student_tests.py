@@ -35,6 +35,34 @@ def test_invalid_selection_never_launches(monkeypatch, paths):
         student_tests.run_student_tests("python", files(), paths)
 
 
+@pytest.mark.parametrize("runtime,path", [
+    ("python", "test_value.PY"), ("python", "checks/test_value.PY"),
+    ("node", "test_value.JS"), ("node", "test_value.MJS"), ("node", "test_value.CJS"),
+    ("java", "ValueTest.JAVA"), ("c", "test_value.SH"), ("cpp", "test_value.SH"),
+])
+def test_noncanonical_test_extensions_rejected_before_launch(monkeypatch, runtime, path):
+    monkeypatch.setattr(autograde, "_run", lambda *a, **k: pytest.fail("must not launch"))
+    with pytest.raises(autograde.AutogradeError, match="lowercase filename extensions"):
+        student_tests.run_student_tests(runtime, [{"path": path, "text": "synthetic"}], [path])
+
+
+@pytest.mark.parametrize("runtime,source,test", [
+    ("python", "A.PY", "test_value.py"), ("node", "A.JS", "test_value.js"),
+    ("c", "A.C", "test_value.sh"), ("cpp", "A.CPP", "test_value.sh"),
+])
+def test_source_candidate_casing_matches_project_validation(monkeypatch, runtime, source, test):
+    seen = []
+    def run(*args, **kwargs):
+        seen.append(args[1])
+        return {"status": "passed", "message": "student test", "advisory_only": True}
+    monkeypatch.setattr(autograde, "_run", run)
+    result = student_tests.run_student_tests(runtime, [
+        {"path": source, "text": "synthetic source"}, {"path": test, "text": "synthetic test"},
+    ], [test])
+    assert seen == [source]
+    assert result["advisory_only"] is True and "score" not in result
+
+
 def test_java_script_disables_processors_and_requires_tests():
     project = [{"path": "src/example/AddTest.java", "text": "package example;\npublic class AddTest {}"}]
     script = student_tests._script("java", project, [project[0]["path"]], True)

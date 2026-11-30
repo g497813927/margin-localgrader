@@ -107,6 +107,19 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     test.renderStudentTests();
     assert.deepEqual([...test.state.student.selected],['MathTest.java','MathTests.java','TestMath.java','helper_test.java']);
   }
+  for (const [runtime,extensions] of [['python',['.py']],['node',['.js','.mjs','.cjs']],['java',['.java']],['c',['.c']],['cpp',['.cpp']]]) {
+    const {test,get}=setup();test.selectSubmissionMode('project');
+    const suffixes=['c','cpp'].includes(runtime)?['.sh']:extensions;
+    const accepted=suffixes.map(ext=>'test_value'+ext);
+    const rejected=suffixes.map(ext=>'test_upper'+ext.toUpperCase());
+    test.state.project.files=[...accepted,...rejected].map(path=>({path,text:'synthetic'}));
+    test.state.autograde.runtimes=[{id:runtime,extensions,installed:true,student_tests_installed:true}];get('autograde-runtime').value=runtime;
+    test.state.student.selected=new Set(rejected);
+    test.renderStudentTests();
+    assert.deepEqual([...test.state.student.selected],accepted,'Only canonical lowercase test suffixes are selectable');
+    assert.deepEqual(get('student-test-files').querySelectorAll('input').map(input=>input.value),accepted);
+    assert.match(get('student-tests-help').textContent,/lowercase extensions/);
+  }
   for (const timeout of ['-100', '120', '']) {
     const {test,get,pending,timeoutDelays}=setup();test.selectSubmissionMode('project');
     test.state.project.files=[{path:'coverage.xml',text:'<coverage/>'}];get('student-timeout').value=timeout;

@@ -384,7 +384,9 @@
     $("student-build-root").value = roots.includes(selectedRoot) ? selectedRoot : roots[0] || "";
     $("student-timeout").max = build ? "120" : "30";
     if (Number($("student-timeout").value) > (build ? 120 : 30)) $("student-timeout").value = "15";
-    const files = state.project.files.filter(file => ["c","cpp"].includes(runtime?.id) ? file.path.endsWith(".sh") : runtime?.extensions?.some(ext => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
+    // Test loaders require canonical lowercase suffixes even though project
+    // source files may use other casing (for example, Python imports and ESM).
+    const files = state.project.files.filter(file => ["c","cpp"].includes(runtime?.id) ? file.path.endsWith(".sh") : runtime?.extensions?.some(ext => file.path.endsWith(ext)));
     const selectionKey = (runtime?.id || "") + ":" + JSON.stringify(files.map(file => file.path));
     if (state.student.selectionKey !== selectionKey) {
       state.student.selectionKey = selectionKey;
@@ -398,7 +400,7 @@
       input.addEventListener("change", () => { if (input.checked) state.student.selected.add(file.path); else state.student.selected.delete(file.path); clearStudentTests("tests"); renderAutogradeControls(); });
       label.append(input, node("span", "", file.path)); list.append(label);
     }
-    $("student-tests-help").textContent = !studentRunnerReady(runtime) ? "Student test runtime unavailable. Follow Set up runtimes, then refresh. No downloads start automatically." : build ? (roots.length ? "The selected build runs its standard test task, including its configured tests. All project files remain available to the offline build." : `No ${runner === "maven" ? "pom.xml" : "Gradle build or settings file"} was found in this archive.`) : "Select the student test files to run. C/C++ use shell test harnesses that compile and run the project. Tests run only when requested.";
+    $("student-tests-help").textContent = !studentRunnerReady(runtime) ? "Student test runtime unavailable. Follow Set up runtimes, then refresh. No downloads start automatically." : build ? (roots.length ? "The selected build runs its standard test task, including its configured tests. All project files remain available to the offline build." : `No ${runner === "maven" ? "pom.xml" : "Gradle build or settings file"} was found in this archive.`) : "Select the student test files to run; test filenames must use lowercase extensions. C/C++ use shell test harnesses that compile and run the project. Tests run only when requested.";
   }
 
   async function runStudentEvidence(coverageOnly = false) {

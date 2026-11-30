@@ -279,11 +279,11 @@ def run_student_tests(runtime_id, project_files, test_paths, timeout_seconds=15,
     allowed = {"python": (".py",), "node": (".js", ".mjs", ".cjs"), "java": (".java",), "c": (".sh",), "cpp": (".sh",)}[runtime_id]
     known = {file["path"] for file in files}
     if len(set(paths)) != len(paths) or any(path not in known or not path.endswith(allowed) for path in paths):
-        raise autograde.AutogradeError("Select distinct test files included in this project for the chosen runtime.")
+        raise autograde.AutogradeError("Select distinct test files included in this project for the chosen runtime, using lowercase filename extensions.")
     if collect_coverage and runtime_id in {"c", "cpp"}:
         raise autograde.AutogradeError("For C/C++, generate coverage in your shell harness and import its LCOV report separately.")
     runtime = autograde._BY_ID[runtime_id]
-    source = next((file for file in files if file["path"].endswith(runtime.extensions) and file["text"].strip()), None)
+    source = next((file for file in files if (file["path"] if runtime_id == "java" else file["path"].lower()).endswith(runtime.extensions) and file["text"].strip()), None)
     if source is None:
         raise autograde.AutogradeError("The project needs a nonblank source file for this runtime.")
     script = _script(runtime_id, files, paths, collect_coverage)
