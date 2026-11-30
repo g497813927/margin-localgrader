@@ -1,4 +1,4 @@
-FROM eclipse-temurin:21-jdk-jammy
+FROM eclipse-temurin:25-jdk-jammy
 # SHA-512 pins were computed from Maven Central artifacts verified against its
 # published .sha512 (JUnit) and .sha1 (JaCoCo) sidecars. Re-verify pins on updates.
 RUN set -eu; \
