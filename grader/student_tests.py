@@ -111,7 +111,16 @@ def _script(runtime_id, files, paths, coverage):
     root = "/work/project/"
     selected = " ".join(quote(root + path) for path in paths)
     if runtime_id == "python":
-        code = "PATHS = " + repr([root + path for path in paths]) + "\nCOVERAGE = " + repr(coverage) + "\n" + '''import importlib, importlib.util, os, sys, unittest, trace
+        # Distinct source roots may contain identically named packages. Keep
+        # their module caches isolated, including imports deferred until a test.
+        known = {file["path"] for file in files}
+        groups = {}
+        for path in paths:
+            parent = PurePosixPath(path).parent
+            while parent != PurePosixPath(".") and str(parent / "__init__.py") in known:
+                parent = parent.parent
+            groups.setdefault(str(parent), []).append(root + path)
+        worker = '''import importlib, importlib.util, os, sys, unittest, trace
 sys.path.insert(0, "/work/project")
 
 def load_selected(path, index):
@@ -147,7 +156,7 @@ if COVERAGE:
     tracer = trace.Trace(count=True, trace=False)
     result = tracer.runfunc(run_selected_tests)
     counts = {(path.replace(os.sep, "/"), line) for path, line in tracer.results().counts}
-    tested = {path for path, line in counts if path.startswith("/work/project/") and path not in PATHS}
+    tested = {path for path, line in counts if path.startswith("/work/project/") and path not in EXCLUDED_PATHS}
     print("Local Python coverage: executed source lines (not branch coverage)")
     for path in sorted(tested):
         lines = sorted(line for filename, line in counts if filename == path)
@@ -155,6 +164,22 @@ if COVERAGE:
 else:
     result = run_selected_tests()
 raise SystemExit(0 if result.wasSuccessful() else 1)
+'''
+        all_paths = [root + path for path in paths]
+        header = "COVERAGE = " + repr(coverage) + "\n"
+        if len(groups) == 1:
+            code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
+        else:
+            child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
+            code = "import json, subprocess, sys\nGROUPS = " + repr(list(groups.items())) + "\n"
+            code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
+            code += '''failed = False
+for label, paths in GROUPS:
+    print("Python test root:", label, flush=True)
+    result = subprocess.run([sys.executable, "-I", "-c", WORKER, json.dumps(paths), json.dumps(EXCLUDED_PATHS)])
+    if result.returncode != 0:
+        failed = True
+raise SystemExit(1 if failed else 0)
 '''
         return "cd /work/project\nexec python3 -I - <<'MARGIN_PYTHON'\n" + code + "MARGIN_PYTHON\n"
     if runtime_id == "node":

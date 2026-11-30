@@ -83,6 +83,15 @@ def test_python_template_preserves_placeholder_words_in_selected_path():
     assert "for index, path in enumerate(PATHS):" in script
 
 
+def test_python_import_root_discovery_stops_at_project_boundary():
+    project = [{"path": "__init__.py", "text": ""},
+               {"path": "checks/__init__.py", "text": ""},
+               {"path": "checks/test_one.py", "text": "pass"}]
+    script = student_tests._script("python", project, ["checks/test_one.py"], False)
+    assert "subprocess.run" not in script
+    assert "'/work/project/checks/test_one.py'" in script
+
+
 def _run_synthetic_python(tmp_path, project, paths, coverage=False):
     """Run only these authored fixtures, never an uploaded/student source file."""
     for file in project:
@@ -108,7 +117,57 @@ def test_packaged_python_tests_initialize_parents_and_keep_relative_imports(tmp_
                                    ["src/checks/nested/test_add.py", "loose/test-other.py"])
     assert result.returncode == 0, result.stderr
     assert "checks.nested.test_add.Check" in result.stderr
-    assert "Ran 2 tests" in result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "Python test root: src" in result.stdout
+    assert "Python test root: loose" in result.stdout
+
+
+def test_python_duplicate_package_roots_isolate_deferred_imports_and_coverage(tmp_path):
+    project, paths = [], []
+    for root, value in (("one", 11), ("two", 22)):
+        path = root + "/tests/test_value.py"
+        paths.append(path)
+        project.extend([
+            {"path": root + "/tests/__init__.py", "text": f"VALUE = {value}\n"},
+            {"path": root + "/tests/helpers.py", "text": "from . import VALUE\n"},
+            {"path": root + "/calculation.py", "text": f"VALUE = sum([{value}, 1])\n"},
+            {"path": path, "text": f'''import unittest
+from .helpers import VALUE
+class Check(unittest.TestCase):
+    def test_value(self):
+        from tests.helpers import VALUE as deferred
+        import calculation
+        self.assertEqual(VALUE, {value})
+        self.assertEqual(deferred, {value})
+        self.assertEqual(calculation.VALUE, {value + 1})
+'''},
+        ])
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    for root in ("one", "two"):
+        assert "Python test root: " + root in result.stdout
+        assert root + "/calculation.py executed lines: 1" in result.stdout
+        assert root + "/tests/__init__.py executed lines: 1" in result.stdout
+    assert "test_value.py executed lines:" not in result.stdout
+
+
+@pytest.mark.parametrize("first_test", [
+    "import unittest\nclass Check(unittest.TestCase):\n def test_fails(self): self.fail('synthetic failure')\n",
+    "# No test cases in this selected file.\n",
+])
+def test_python_root_failure_does_not_skip_later_roots(tmp_path, first_test):
+    project = [
+        {"path": "one/tests/__init__.py", "text": ""},
+        {"path": "one/tests/test_first.py", "text": first_test},
+        {"path": "two/tests/__init__.py", "text": ""},
+        {"path": "two/tests/test_second.py", "text": "import unittest\nclass Check(unittest.TestCase):\n def test_later(self): self.assertTrue(True)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project,
+                                   ["one/tests/test_first.py", "two/tests/test_second.py"])
+    assert result.returncode != 0
+    assert "test_later (tests.test_second.Check.test_later) ... ok" in result.stderr
+    assert "Python test root: two" in result.stdout
 
 
 def test_python_coverage_includes_import_time_source_and_package_initialization(tmp_path):
@@ -136,7 +195,7 @@ def test_python_coverage_normalizes_native_trace_paths(separator, capsys):
         (root + "/test_add.py", 1), (root + "-outside/other.py", 5),
     ]}
     tracer = SimpleNamespace(runfunc=lambda run: run(), results=lambda: SimpleNamespace(counts=counts))
-    namespace = {"os": SimpleNamespace(sep=separator), "PATHS": [root + "/test_add.py"],
+    namespace = {"os": SimpleNamespace(sep=separator), "EXCLUDED_PATHS": [root + "/test_add.py"],
                  "trace": SimpleNamespace(Trace=lambda **kwargs: tracer), "run_selected_tests": lambda: None}
     exec(compile(ast.Module(body=coverage.body, type_ignores=[]), "<synthetic-coverage>", "exec"), namespace)
     output = capsys.readouterr().out
