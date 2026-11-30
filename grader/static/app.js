@@ -9,7 +9,7 @@
   state.vision = { file: null, prepared: null, analysis: null, detected: [], nativeImported: false, busy: false, epoch: 0, controller: null, added: false };
   state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
   state.lint = { busy: false, epoch: 0, controller: null, result: null };
-  state.student = { busy: false, epoch: 0, controller: null, selected: new Set(), result: null };
+  state.student = { busy: false, epoch: 0, controller: null, activeKind: null, selected: new Set(), result: null, coverageResult: null };
   state.submissionMode = "document";
   state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
@@ -298,7 +298,6 @@
   }
 
   function clearAutograde(clearDiagnostics = true) {
-    clearStudentTests();
     if (clearDiagnostics) clearLint();
     const review = state.autograde;
     review.epoch += 1;
@@ -326,6 +325,16 @@
     return state.autograde.runtimes.find((runtime) => runtime.id === $("autograde-runtime").value);
   }
 
+  function studentJavaRunner() {
+    return selectedAutogradeRuntime()?.id === "java" && ["maven", "gradle"].includes($("student-java-runner").value) ? $("student-java-runner").value : "junit";
+  }
+
+  function studentRunnerReady(runtime) {
+    const runner = studentJavaRunner();
+    const builds = Array.isArray(runtime?.build_runners) ? runtime.build_runners : [];
+    return runner === "junit" ? runtime?.student_tests_installed === true : builds.find(item => item.id === runner)?.installed === true;
+  }
+
   function renderAutogradeControls() {
     const review = state.autograde, runtime = selectedAutogradeRuntime();
     $("autograde-run").disabled = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || state.student.busy || !$("submission-code").checked || !review.available || !runtime?.installed || !$("submission-text").value.trim() || !$("autograde-tests").value.trim() || (state.submissionMode === "project" && !$("autograde-entrypoint").value);
@@ -338,65 +347,94 @@
     $("autograde-refresh").disabled = review.loading || review.busy || state.lint.busy || state.student.busy;
     $("autograde-template").disabled = !runtime || review.busy || state.lint.busy || state.student.busy;
     const blocked = !state.initialized || state.busy || state.vision.busy || state.project.loading || review.busy || state.lint.busy || state.student.busy;
-    $("student-tests-run").disabled = blocked || state.submissionMode !== "project" || !review.available || runtime?.student_tests_installed !== true || !state.student.selected.size;
+    const build = studentJavaRunner() !== "junit";
+    $("student-tests-run").disabled = blocked || state.submissionMode !== "project" || !review.available || !studentRunnerReady(runtime) || (build ? !$("student-build-root").value : !state.student.selected.size);
     $("student-coverage-read").disabled = blocked || state.submissionMode !== "project" || !state.project.files.length;
-    $("student-coverage-collect").disabled = blocked || runtime?.student_coverage_supported !== true;
-    if (runtime?.student_coverage_supported !== true) $("student-coverage-collect").checked = false;
+    $("student-coverage-collect").disabled = blocked || (!build && runtime?.student_coverage_supported !== true);
+    if (!build && runtime?.student_coverage_supported !== true) $("student-coverage-collect").checked = false;
+    $("student-java-runner").disabled = blocked;
+    $("student-build-root").disabled = blocked;
   }
 
-  function clearStudentTests() {
-    state.student.epoch += 1; state.student.controller?.abort();
-    state.student.controller = null; state.student.busy = false; state.student.result = null;
-    $("student-tests-output").textContent = ""; $("student-coverage-output").textContent = "";
-    status("student-tests-status", "");
+  function clearStudentTests(kind = "all") {
+    const review = state.student;
+    // A runtime/test setting does not change an imported report. Keep the
+    // unrelated result and its pending read intact when only tests change.
+    if (!review.busy || kind === "all" || review.activeKind === kind) {
+      review.epoch += 1; review.controller?.abort();
+      review.controller = null; review.busy = false; review.activeKind = null;
+      status("student-tests-status", "");
+    }
+    if (kind !== "coverage") { review.result = null; $("student-tests-output").textContent = ""; }
+    if (kind !== "tests") { review.coverageResult = null; $("student-coverage-output").textContent = ""; }
   }
 
   function renderStudentTests() {
     const runtime = selectedAutogradeRuntime(), list = $("student-test-files"); list.replaceChildren();
+    if (!$("student-java-runner").value) $("student-java-runner").value = "junit";
+    const runner = studentJavaRunner(), build = runner !== "junit";
+    $("student-java-options").hidden = runtime?.id !== "java";
+    $("student-build-root-field").hidden = !build;
+    $("student-test-selection").hidden = build;
+    $("student-build-help").hidden = !build;
+    const manifests = runner === "maven" ? ["pom.xml"] : ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+    const roots = [...new Set(state.project.files.filter(file => manifests.includes(file.path.split("/").pop())).map(file => file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "."))].sort();
+    const selectedRoot = $("student-build-root").value;
+    $("student-build-root").replaceChildren(...roots.map(root => { const option = node("option", "", root === "." ? "Project root" : root); option.value = root; return option; }));
+    $("student-build-root").value = roots.includes(selectedRoot) ? selectedRoot : roots[0] || "";
+    $("student-timeout").max = build ? "120" : "30";
+    if (Number($("student-timeout").value) > (build ? 120 : 30)) $("student-timeout").value = "15";
     const files = state.project.files.filter(file => ["c","cpp"].includes(runtime?.id) ? file.path.endsWith(".sh") : runtime?.extensions?.some(ext => (runtime.id === "java" ? file.path : file.path.toLowerCase()).endsWith(ext)));
     const selectionKey = (runtime?.id || "") + ":" + JSON.stringify(files.map(file => file.path));
     if (state.student.selectionKey !== selectionKey) {
       state.student.selectionKey = selectionKey;
-      state.student.selected = new Set(files.filter(file => /(?:^|\/)(?:test[^/]*|[^/]*[._]test[^/]*|[^/]*Tests?\.java)$/i.test(file.path)).map(file => file.path));
+      state.student.selected = new Set(files.filter(file => /(?:^|\/)(?:test[^/]*|[^/]*[._]test[^/]*)$/i.test(file.path) || /Tests?\.java$/.test(file.path)).map(file => file.path));
     }
     const paths = new Set(files.map(file => file.path));
     for (const path of state.student.selected) if (!paths.has(path)) state.student.selected.delete(path);
     for (const file of files) {
       const label = node("label", "vision-review-check"), input = node("input"); input.type = "checkbox"; input.value = file.path;
       input.checked = state.student.selected.has(file.path);
-      input.addEventListener("change", () => { if (input.checked) state.student.selected.add(file.path); else state.student.selected.delete(file.path); clearStudentTests(); renderAutogradeControls(); });
+      input.addEventListener("change", () => { if (input.checked) state.student.selected.add(file.path); else state.student.selected.delete(file.path); clearStudentTests("tests"); renderAutogradeControls(); });
       label.append(input, node("span", "", file.path)); list.append(label);
     }
-    $("student-tests-help").textContent = runtime?.student_tests_installed === true ? "Select the student test files to run. C/C++ use shell test harnesses that compile and run the project. Tests run only when requested." : "Student test runtime unavailable. Follow Set up runtimes, then refresh. No downloads start automatically.";
+    $("student-tests-help").textContent = !studentRunnerReady(runtime) ? "Student test runtime unavailable. Follow Set up runtimes, then refresh. No downloads start automatically." : build ? (roots.length ? "The selected build runs its standard test task, including its configured tests. All project files remain available to the offline build." : `No ${runner === "maven" ? "pom.xml" : "Gradle build or settings file"} was found in this archive.`) : "Select the student test files to run. C/C++ use shell test harnesses that compile and run the project. Tests run only when requested.";
   }
 
   async function runStudentEvidence(coverageOnly = false) {
     const review = state.student, runtime = selectedAutogradeRuntime();
     if (review.busy || state.autograde.busy || state.lint.busy || state.busy || state.vision.busy || state.project.loading) return;
     if (state.submissionMode !== "project" || !state.project.files.length) return;
-    const timeout = Number($("autograde-timeout").value);
-    if (!coverageOnly && (!state.autograde.available || runtime?.student_tests_installed !== true || !review.selected.size || !Number.isInteger(timeout) || timeout < 1 || timeout > 30)) {
-      status("student-tests-status", "Choose an installed runtime, select student tests, and set a 1–30 second time limit.", true); return;
+    const runner = studentJavaRunner(), build = runner !== "junit";
+    const timeout = Number($("student-timeout").value), maximum = build ? 120 : 30;
+    if (!coverageOnly && (!state.autograde.available || !studentRunnerReady(runtime) || (build ? !$("student-build-root").value : !review.selected.size) || !Number.isInteger(timeout) || timeout < 1 || timeout > maximum)) {
+      status("student-tests-status", `Choose an installed runtime, ${build ? "select a build root" : "select student tests"}, and set a 1–${maximum} second time limit.`, true); return;
     }
-    clearStudentTests(); const epoch = review.epoch, pageEpoch = state.pageEpoch;
-    review.busy = true; review.controller = new AbortController(); renderAutogradeControls();
+    const kind = coverageOnly ? "coverage" : "tests";
+    clearStudentTests(kind); const epoch = review.epoch, pageEpoch = state.pageEpoch;
+    review.busy = true; review.activeKind = kind; review.controller = new AbortController(); renderAutogradeControls();
     status("student-tests-status", coverageOnly ? "Reading submitted coverage reports locally…" : "Running selected student tests locally…");
     try {
       const payload = { project_files: state.project.files.map(file => ({path:file.path,text:file.text})) };
-      if (!coverageOnly) Object.assign(payload, {runtime_id:runtime.id,test_paths:[...review.selected],timeout_seconds:timeout,collect_coverage:!!$("student-coverage-collect").checked});
-      const result = await api(coverageOnly ? "/api/autograde/coverage" : "/api/autograde/student-tests", {...jsonRequest(payload),signal:review.controller.signal}, (Number.isFinite(timeout) ? timeout + 90 : 105) * 1000);
+      if (!coverageOnly) {
+        Object.assign(payload, {runtime_id:runtime.id,test_paths:build ? [] : [...review.selected],timeout_seconds:timeout,collect_coverage:!!$("student-coverage-collect").checked});
+        if (build) Object.assign(payload, {java_runner:runner,build_root:$("student-build-root").value});
+      }
+      const requestTimeout = coverageOnly ? 30000 : (timeout + 90) * 1000;
+      const result = await api(coverageOnly ? "/api/autograde/coverage" : "/api/autograde/student-tests", {...jsonRequest(payload),signal:review.controller.signal}, requestTimeout);
       if (epoch !== review.epoch || pageEpoch !== state.pageEpoch) return;
       if (coverageOnly) {
         if (!Array.isArray(result.reports) || !Array.isArray(result.warnings) || result.advisory_only !== true) throw new Error("Invalid local coverage response.");
+        review.coverageResult = result;
         $("student-coverage-output").textContent = result.reports.map(report => `${report.path} · ${report.format} · student-supplied, unverified\nLines: ${report.line_total == null ? "unavailable" : `${report.line_covered}/${report.line_total} (${report.line_percent == null ? "n/a" : fmt(report.line_percent) + "%"})`}\nBranches: ${report.branch_total == null ? "unavailable" : `${report.branch_covered}/${report.branch_total} (${report.branch_percent == null ? "n/a" : fmt(report.branch_percent) + "%"})`}`).concat(result.warnings).join("\n\n") || "No supported coverage reports found in this archive.";
       } else {
         if (!["passed","failed","timeout","error"].includes(result.status) || result.advisory_only !== true || typeof result.stdout !== "string" || typeof result.stderr !== "string") throw new Error("Invalid local student-test response.");
         review.result = result;
-        $("student-tests-output").textContent = [result.status, result.message, result.coverage_note, result.stdout, result.stderr].filter(Boolean).join("\n\n");
+        $("student-tests-output").textContent = [result.status, result.message, result.build_note, result.coverage_note, result.stdout, result.stderr].filter(Boolean).join("\n\n");
       }
       status("student-tests-status", "Evidence ready. Student tests and coverage do not prove correctness. Model and instructor scores are unchanged.");
     } catch (error) { if (epoch === review.epoch && pageEpoch === state.pageEpoch) status("student-tests-status",error.message,true); }
-    finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) {review.busy=false;review.controller=null;renderAutogradeControls();} }
+    finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) {review.busy=false;review.controller=null;review.activeKind=null;renderAutogradeControls();} }
   }
 
   async function refreshAutogradeRuntimes() {
@@ -1516,6 +1554,7 @@
     });
     $("autograde-refresh").addEventListener("click", refreshAutogradeRuntimes);
     $("autograde-runtime").addEventListener("change", () => {
+      clearStudentTests("tests");
       clearAutograde();
       $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || "";
       renderProjectEntrypoints();
@@ -1529,12 +1568,20 @@
       renderAutogradeControls();
       status("autograde-status", "Example tests inserted. Adapt them to your assignment before running.");
     });
-    for (const id of ["autograde-filename", "autograde-tests", "autograde-timeout"]) $(id).addEventListener("input", clearAutograde);
+    for (const id of ["autograde-filename", "autograde-tests"]) $(id).addEventListener("input", clearAutograde);
+    $("autograde-timeout").addEventListener("input", clearAutograde);
     $("autograde-run").addEventListener("click", runAutograde);
     $("lint-run").addEventListener("click", runLint);
     $("student-tests-run").addEventListener("click", () => runStudentEvidence());
     $("student-coverage-read").addEventListener("click", () => runStudentEvidence(true));
-    $("student-coverage-collect").addEventListener("change", () => { clearStudentTests(); renderAutogradeControls(); });
+    $("student-coverage-collect").addEventListener("change", () => { clearStudentTests("tests"); renderAutogradeControls(); });
+    $("student-timeout").addEventListener("input", () => { clearStudentTests("tests"); renderAutogradeControls(); });
+    $("student-build-root").addEventListener("change", () => { clearStudentTests("tests"); renderAutogradeControls(); });
+    $("student-java-runner").addEventListener("change", () => {
+      clearStudentTests("tests");
+      $("student-timeout").value = studentJavaRunner() === "junit" ? "15" : "60";
+      renderStudentTests(); renderAutogradeControls();
+    });
     $("vision-file").addEventListener("change", () => {
       const files = $("vision-file").files;
       const file = files[0];
@@ -1588,7 +1635,7 @@
     $("rubric-title").addEventListener("input", (event) => { state.rubric.title = event.target.value; invalidate(); });
     $("rubric-instructions").addEventListener("input", (event) => { state.rubric.instructions = event.target.value; invalidate(); });
     $("submission-code").addEventListener("change", () => { setCodeMode($("submission-code").checked); invalidate(); });
-    $("submission-text").addEventListener("input", () => { invalidate(); updateTextMeta(); });
+    $("submission-text").addEventListener("input", () => { clearStudentTests(); invalidate(); updateTextMeta(); });
     $("submission-name").addEventListener("input", invalidate);
     $("add-criterion").addEventListener("click", () => { const id = uid("criterion"); state.rubric.criteria.push({ id, name: "New criterion", description: "", levels: [{ id: uid("level"), label: "Meets expectations", points: 5, description: "" }, { id: uid("level"), label: "Needs improvement", points: 0, description: "" }] }); state.expandedCriteria.add(id); invalidate(); renderRubric(); const input = $("criteria-editor").lastElementChild.querySelector(".criterion-name"); input.focus(); input.select(); });
     $("model-search").addEventListener("input", renderPicker);

@@ -1,4 +1,6 @@
 import io
+import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -77,3 +79,81 @@ def test_python_template_preserves_placeholder_words_in_selected_path():
     assert "'/work/project/test_COVERAGE_PATHS.py'" in script
     assert "COVERAGE = True" in script
     assert "for index, path in enumerate(PATHS):" in script
+
+
+def _run_synthetic_python(tmp_path, project, paths, coverage=False):
+    """Run only these authored fixtures, never an uploaded/student source file."""
+    for file in project:
+        path = tmp_path / file["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(file["text"], encoding="utf-8")
+    shell = student_tests._script("python", project, paths, coverage)
+    code = shell.split("<<'MARGIN_PYTHON'\n", 1)[1].rsplit("MARGIN_PYTHON\n", 1)[0]
+    code = code.replace("/work/project", tmp_path.as_posix())
+    return subprocess.run([sys.executable, "-I", "-c", code], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=10)
+
+
+def test_packaged_python_tests_initialize_parents_and_keep_relative_imports(tmp_path):
+    project = [
+        {"path": "src/checks/__init__.py", "text": "ROOT_VALUE = 7\n"},
+        {"path": "src/checks/helpers.py", "text": "from . import ROOT_VALUE\nVALUE = ROOT_VALUE\n"},
+        {"path": "src/checks/nested/__init__.py", "text": ""},
+        {"path": "src/checks/nested/test_add.py", "text": "import unittest\nfrom ..helpers import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 7)\n"},
+        {"path": "loose/test-other.py", "text": "import unittest\nclass Loose(unittest.TestCase):\n def test_value(self): self.assertTrue(True)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project,
+                                   ["src/checks/nested/test_add.py", "loose/test-other.py"])
+    assert result.returncode == 0, result.stderr
+    assert "checks.nested.test_add.Check" in result.stderr
+    assert "Ran 2 tests" in result.stderr
+
+
+def test_python_coverage_includes_import_time_source_and_package_initialization(tmp_path):
+    project = [
+        {"path": "checks/__init__.py", "text": "INITIALIZED = True\n"},
+        {"path": "constant.py", "text": "VALUE = sum([2, 3])\n"},
+        {"path": "checks/test_constant.py", "text": "import unittest\nfrom constant import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 5)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["checks/test_constant.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "constant.py executed lines: 1" in result.stdout
+    assert "checks/__init__.py executed lines: 1" in result.stdout
+    assert "test_constant.py executed lines:" not in result.stdout
+
+
+def test_java_unicode_names_and_project_relative_fixtures():
+    import shlex
+    project = [{"path": "src/école/ÉquationTest.java", "text": '''
+/* package fake; */
+@Deprecated
+package école /* comment */ . essais;
+public class ÉquationTest {}
+'''}]
+    script = student_tests._script("java", project, [project[0]["path"]], True)
+    assert script.startswith("cd /work/project || exit $?\n")
+    assert "LANG=C.UTF-8 LC_ALL=C.UTF-8" in script
+    assert "-encoding UTF-8" in script
+    assert "--select-class " + shlex.quote("école.essais.ÉquationTest") in script
+    assert shlex.quote("/work/coverage-classes/école/essais/ÉquationTest.class") in script
+
+
+@pytest.mark.parametrize("name", ["ÉquationTest", "変数Test", "\u2160Test", "$Check", "\u203fCheck", "A\u0301Test"])
+def test_java_identifier_categories(name):
+    assert student_tests._java_identifier(name)
+
+
+@pytest.mark.parametrize("name", ["9Test", "a-b", "x/y", "x;exit", "\u0301Test"])
+def test_java_invalid_identifiers(name):
+    assert not student_tests._java_identifier(name)
+
+
+def test_java_escaped_package_and_literal_comments_do_not_confuse_discovery():
+    source = r'''/* package wrong; */ @Mark("package fake; \" quote")
+    p\u0061ckage \u00e9cole.essais;
+    class Test { String x = "package other;"; }
+    '''
+    assert student_tests._java_package(source) == "école.essais"
+    assert student_tests._java_package('class Test { String x = "package other;"; }') == ""
+    assert student_tests._java_unicode(r"\\u0061") == r"\\u0061"
+    assert student_tests._java_unicode(r"\uD835\uDC9CTest") == "𝒜Test"

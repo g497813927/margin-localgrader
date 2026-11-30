@@ -55,3 +55,77 @@ def test_unrelated_xml_is_not_parsed_and_paths_are_checked():
 
 def test_incomplete_lcov_is_rejected():
     assert parse('SF:a.js\nDA:1,1\n', 'result.lcov')["warnings"]
+
+
+def test_lcov_repeated_tests_validate_record_totals_then_union_hits():
+    text = ('TN:first\nSF:src/a.js\nDA:1,1\nDA:2,0\nLF:2\nLH:1\n'
+            'BRDA:2,0,0,1\nBRDA:2,0,1,-\nBRF:2\nBRH:1\nend_of_record\n'
+            'TN:second\nSF:src/a.js\nDA:1,2\nDA:2,4\nLF:2\nLH:2\n'
+            'BRDA:2,0,0,3\nBRDA:2,0,1,1\nBRF:2\nBRH:2\nend_of_record\n')
+    result = parse(text, 'coverage.info')
+    assert result['warnings'] == []
+    report = result['reports'][0]
+    assert (report['line_covered'], report['line_total']) == (2, 2)
+    assert (report['branch_covered'], report['branch_total']) == (2, 2)
+    assert report['line_percent'] == report['branch_percent'] == 100
+
+
+@pytest.mark.parametrize('path', ['coverage.info', 'reports/custom.info', 'results.LCOV'])
+def test_lcov_report_names_are_recognized_by_contents(path):
+    report = parse('SF:src/a.py\nDA:1,0\nend_of_record\n', path)['reports'][0]
+    assert report['format'] == 'LCOV' and report['line_percent'] == 0
+    assert report['path'] == path
+
+
+def test_unrelated_info_file_is_not_reported_as_malformed_coverage():
+    assert parse('Application info\nVersion: 2\n', 'application.info') == {
+        'reports': [], 'warnings': [], 'advisory_only': True}
+
+
+@pytest.mark.parametrize('body', [
+    'DA:1,1\nLF:2\nLH:1\n',
+    'DA:1,1\nLF:1\nLH:0\n',
+    'BRDA:1,0,0,1\nBRF:1\nBRH:0\n',
+    'BRDA:0,0,0,1\n',
+    'LF:1\nLH:2\n',
+    'LF:1\n',
+    'DA:1,1\nTN:misplaced\n',
+])
+def test_lcov_inconsistent_record_counters_are_rejected(body):
+    result = parse('SF:a.py\n' + body + 'end_of_record\n', 'coverage.info')
+    assert not result['reports'] and result['warnings']
+
+
+@pytest.mark.parametrize('first,second', [
+    ('LF:2\nLH:1\n', 'LF:2\nLH:1\n'),
+    ('LF:2\nLH:1\n', 'LF:2\nLH:2\n'),
+    ('DA:1,1\nDA:2,0\n', 'LF:2\nLH:1\n'),
+])
+def test_lcov_ambiguous_overlapping_summary_records_are_not_guessed(first, second):
+    text = ('SF:a.py\n' + first + 'end_of_record\n'
+            'SF:a.py\n' + second + 'end_of_record\n')
+    result = parse(text, 'coverage.info')
+    assert not result['reports'] and result['warnings']
+
+
+def test_lcov_single_summary_record_and_distinct_source_totals_are_supported():
+    text = ('SF:a.py\nLF:2\nLH:1\nend_of_record\n'
+            'SF:b.py\nLF:2\nLH:2\nend_of_record\n')
+    report = parse(text, 'coverage.info')['reports'][0]
+    assert (report['line_covered'], report['line_total'], report['line_percent']) == (3, 4, 75)
+    assert report['branch_percent'] is None
+
+
+def test_lcov_does_not_present_partial_file_branch_counts_as_overall_coverage():
+    text = ('SF:a.py\nDA:1,1\nBRDA:1,0,0,1\nend_of_record\n'
+            'SF:b.py\nDA:1,1\nend_of_record\n')
+    report = parse(text, 'coverage.info')['reports'][0]
+    assert report['line_percent'] == 100
+    assert report['branch_covered'] is report['branch_total'] is report['branch_percent'] is None
+
+
+def test_lcov_explicit_zero_branch_counts_are_not_missing_data():
+    text = ('SF:a.py\nDA:1,1\nBRDA:1,0,0,1\nend_of_record\n'
+            'SF:b.py\nDA:1,1\nBRF:0\nBRH:0\nend_of_record\n')
+    report = parse(text, 'coverage.info')['reports'][0]
+    assert (report['branch_covered'], report['branch_total'], report['branch_percent']) == (1, 1, 100)

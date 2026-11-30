@@ -2,9 +2,108 @@
 from pathlib import PurePosixPath
 import re
 import shlex
+import unicodedata
 
 from . import autograde
 from .code_projects import normalize_path, validate_project_files
+
+
+def _java_ignorable(char):
+    code = ord(char)
+    return code <= 8 or 14 <= code <= 27 or 127 <= code <= 159 or unicodedata.category(char) == "Cf"
+
+
+def _java_start(char):
+    return unicodedata.category(char) in {"Lu", "Ll", "Lt", "Lm", "Lo", "Nl", "Sc", "Pc"}
+
+
+def _java_part(char):
+    return _java_start(char) or unicodedata.category(char) in {"Nd", "Mc", "Mn"} or _java_ignorable(char)
+
+
+def _java_identifier(value):
+    return bool(value) and _java_start(value[0]) and all(_java_part(char) for char in value[1:])
+
+
+def _java_name(value):
+    # Java treats identifier-ignorable characters as absent when comparing names.
+    return "".join(char for char in value if not _java_ignorable(char))
+
+
+def _java_unicode(text):
+    """Apply Java's eligible-backslash rule before scanning comments or tokens."""
+    output, index, backslashes, escaped = [], 0, 0, False
+    while index < len(text):
+        char = text[index]
+        translated = False
+        if char == "\\" and (escaped or backslashes % 2 == 0) and text[index + 1:index + 2] == "u":
+            end = index + 1
+            while end < len(text) and text[end] == "u":
+                end += 1
+            digits = text[end:end + 4]
+            if not re.fullmatch(r"[0-9a-fA-F]{4}", digits):
+                raise autograde.AutogradeError("A Java source contains an invalid Unicode escape.")
+            char, index, translated = chr(int(digits, 16)), end + 4, True
+        else:
+            index += 1
+        output.append(char)
+        backslashes = backslashes + 1 if char == "\\" else 0
+        escaped = translated
+    # Java escapes encode UTF-16 units, including paired supplementary characters.
+    return "".join(output).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def _java_tokens(text):
+    text, index = _java_unicode(text), 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace():
+            index += 1
+        elif text.startswith("//", index):
+            end = re.compile(r"[\r\n]").search(text, index + 2)
+            index = end.start() if end else len(text)
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = end + 2 if end >= 0 else len(text)
+        elif char in "\"'":
+            delimiter = '"""' if text.startswith('"""', index) else char
+            index += len(delimiter)
+            while index < len(text):
+                if text[index] == "\\":
+                    index += 2
+                elif text.startswith(delimiter, index):
+                    index += len(delimiter)
+                    break
+                else:
+                    index += 1
+        elif _java_start(char):
+            end = index + 1
+            while end < len(text) and _java_part(text[end]):
+                end += 1
+            yield _java_name(text[index:end])
+            index = end
+        else:
+            yield char
+            index += 1
+
+
+def _java_package(text):
+    tokens = iter(_java_tokens(text))
+    for token in tokens:
+        if token != "package":
+            continue
+        parts = []
+        while True:
+            name = next(tokens, "")
+            if not _java_identifier(name):
+                raise autograde.AutogradeError("A Java source contains an invalid package declaration.")
+            parts.append(name)
+            separator = next(tokens, "")
+            if separator == ";":
+                return ".".join(parts)
+            if separator != ".":
+                raise autograde.AutogradeError("A Java source contains an invalid package declaration.")
+    return ""
 
 
 def _script(runtime_id, files, paths, coverage):
@@ -12,23 +111,41 @@ def _script(runtime_id, files, paths, coverage):
     root = "/work/project/"
     selected = " ".join(quote(root + path) for path in paths)
     if runtime_id == "python":
-        code = "PATHS = " + repr([root + path for path in paths]) + "\nCOVERAGE = " + repr(coverage) + "\n" + '''import importlib.util, os, sys, unittest, trace
+        code = "PATHS = " + repr([root + path for path in paths]) + "\nCOVERAGE = " + repr(coverage) + "\n" + '''import importlib, importlib.util, os, sys, unittest, trace
 sys.path.insert(0, "/work/project")
-suite = unittest.TestSuite()
-for index, path in enumerate(PATHS):
-    sys.path.insert(0, os.path.dirname(path))
+
+def load_selected(path, index):
+    directory = os.path.dirname(path)
+    name = os.path.splitext(os.path.basename(path))[0]
+    parts = [] if name == "__init__" else [name]
+    parent = directory
+    while os.path.isfile(os.path.join(parent, "__init__.py")):
+        parts.insert(0, os.path.basename(parent))
+        parent = os.path.dirname(parent)
+    if parent != directory:
+        # Normal import initializes parent packages and preserves identities if a
+        # package initializer already imported this selected test module.
+        sys.path.insert(0, parent)
+        return importlib.import_module(".".join(parts))
+    sys.path.insert(0, directory)
     name = "margin_student_test_" + str(index)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
-    suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
-if not suite.countTestCases():
-    raise SystemExit("No unittest test cases found in the selected files.")
-runner = unittest.TextTestRunner(verbosity=2)
+    return module
+
+def run_selected_tests():
+    suite = unittest.TestSuite()
+    for index, path in enumerate(PATHS):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(load_selected(path, index)))
+    if not suite.countTestCases():
+        raise SystemExit("No unittest test cases found in the selected files.")
+    return unittest.TextTestRunner(verbosity=2).run(suite)
+
 if COVERAGE:
     tracer = trace.Trace(count=True, trace=False)
-    result = tracer.runfunc(runner.run, suite)
+    result = tracer.runfunc(run_selected_tests)
     counts = tracer.results().counts
     tested = {path for path, line in counts if path.startswith("/work/project/") and path not in PATHS}
     print("Local Python coverage: executed source lines (not branch coverage)")
@@ -36,7 +153,7 @@ if COVERAGE:
         lines = sorted(line for filename, line in counts if filename == path)
         print(path.removeprefix("/work/project/"), "executed lines:", ", ".join(map(str, lines)))
 else:
-    result = runner.run(suite)
+    result = run_selected_tests()
 raise SystemExit(0 if result.wasSuccessful() else 1)
 '''
         return "cd /work/project\nexec python3 -I - <<'MARGIN_PYTHON'\n" + code + "MARGIN_PYTHON\n"
@@ -48,14 +165,14 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
         classes = []
         for path in paths:
             text = next(file["text"] for file in files if file["path"] == path)
-            package = re.search(r"(?m)^\s*package\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*;", text)
+            package = _java_package(text)
             stem = PurePosixPath(path).stem
-            if not re.fullmatch(r"[A-Za-z_$][\w$]*", stem):
+            if not _java_identifier(stem):
                 raise autograde.AutogradeError("JUnit test filenames must match a valid Java class name.")
-            classes.append((package[1] + "." if package else "") + stem)
+            classes.append((package + "." if package else "") + _java_name(stem))
         selectors = " ".join("--select-class " + quote(name) for name in classes)
         agent = " -javaagent:/opt/margin/jacocoagent.jar=destfile=/work/coverage.exec" if coverage else ""
-        script = "mkdir -p /work/classes\njavac -J-Xmx256m -proc:none -g -cp /opt/margin/junit.jar -d /work/classes " + sources + " || exit $?\n"
+        script = "cd /work/project || exit $?\nexport LANG=C.UTF-8 LC_ALL=C.UTF-8\nmkdir -p /work/classes\njavac -J-Xmx256m -proc:none -g -encoding UTF-8 -cp /opt/margin/junit.jar -d /work/classes " + sources + " || exit $?\n"
         script += "java -Xmx256m -XX:ActiveProcessorCount=1" + agent + " -jar /opt/margin/junit.jar execute --disable-ansi-colors --fail-if-no-tests --class-path /work/classes " + selectors + "\nresult=$?\n"
         if coverage:
             script += "cp -R /work/classes /work/coverage-classes\n"
@@ -69,7 +186,14 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
     return "cd /work/project\nset -e\n" + "\n".join("/bin/sh " + quote(root + path) for path in paths) + "\n"
 
 
-def run_student_tests(runtime_id, project_files, test_paths, timeout_seconds=15, collect_coverage=False):
+def run_student_tests(runtime_id, project_files, test_paths, timeout_seconds=15, collect_coverage=False,
+                      java_runner="junit", build_root="."):
+    if java_runner != "junit":
+        from .java_builds import run_java_build
+        return run_java_build(runtime_id, project_files, test_paths, timeout_seconds,
+                              collect_coverage, java_runner, build_root)
+    if build_root != ".":
+        raise autograde.AutogradeError("Build roots apply only to Maven and Gradle.")
     files = validate_project_files(project_files)
     if runtime_id not in autograde._BY_ID:
         raise autograde.AutogradeError("Choose a supported student-test runtime.")

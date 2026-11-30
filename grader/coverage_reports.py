@@ -89,13 +89,36 @@ def _cobertura(root):
     return "Cobertura XML", line_pair, branch_pair
 
 
+def _lcov_record_pair(record, kind, covered_name, total_name):
+    items, totals = record[kind], record["totals"]
+    if items:
+        pair = (sum(items.values()), len(items))
+        # Summary counters belong to this SF section, not to all sections with
+        # the same source filename. Check them before merging coverage hits.
+        for name, expected in ((covered_name, pair[0]), (total_name, pair[1])):
+            if name in totals and totals[name] != expected:
+                raise ValueError
+        return pair
+    if covered_name in totals or total_name in totals:
+        pair = (totals.get(covered_name), totals.get(total_name))
+        _pair(*pair)
+        return pair
+    return None, None
+
+
 def _lcov(text):
-    files, current = {}, None
+    files, current, pending_test_name = {}, None, False
     for raw in text.splitlines():
-        if raw.startswith("SF:"):
+        if raw.startswith("TN:"):
+            if current is not None or pending_test_name:
+                raise ValueError
+            pending_test_name = True
+        elif raw.startswith("SF:"):
             if current is not None or not raw[3:]:
                 raise ValueError
-            current = files.setdefault(raw[3:], {"lines": {}, "branches": {}, "totals": {}})
+            current = {"lines": {}, "branches": {}, "totals": {}}
+            files.setdefault(raw[3:], []).append(current)
+            pending_test_name = False
         elif raw == "end_of_record":
             if current is None:
                 raise ValueError
@@ -116,6 +139,8 @@ def _lcov(text):
                 if len(values) != 4:
                     raise ValueError
                 key = tuple(_number(v) for v in values[:3])
+                if key[0] == 0:
+                    raise ValueError
                 hit = False if values[3] == "-" else _number(values[3]) > 0
                 current["branches"][key] = current["branches"].get(key, False) or hit
             else:
@@ -124,25 +149,42 @@ def _lcov(text):
                 if old is not None and old != number:
                     raise ValueError
                 current["totals"][field] = number
-    if current is not None or not files:
+    if current is not None or pending_test_name or not files:
         raise ValueError
     results = []
     for kind, covered_name, total_name in (("lines", "LH", "LF"), ("branches", "BRH", "BRF")):
         pairs = []
-        for record in files.values():
-            items, totals = record[kind], record["totals"]
-            if items:
-                pair = (sum(items.values()), len(items))
-            elif total_name in totals or covered_name in totals:
-                pair = (totals.get(covered_name), totals.get(total_name))
-                _pair(*pair)
+        for records in files.values():
+            merged, summaries, known = {}, [], False
+            for record in records:
+                pair = _lcov_record_pair(record, kind, covered_name, total_name)
+                known |= pair != (None, None)
+                if record[kind]:
+                    for key, hit in record[kind].items():
+                        merged[key] = merged.get(key, False) or hit
+                elif pair not in ((None, None), (0, 0)):
+                    summaries.append(pair)
+            # Without coverpoint identities, overlapping records cannot be
+            # unioned safely. Reject ambiguous totals rather than adding them
+            # or assuming that equal counts describe the same covered lines.
+            if summaries:
+                if merged or len(summaries) != 1:
+                    raise ValueError
+                pairs.append(summaries[0])
             else:
-                continue
-            pairs.append(pair)
-        results.append((sum(p[0] for p in pairs), sum(p[1] for p in pairs)) if pairs else (None, None))
+                pairs.append((sum(merged.values()), len(merged)) if known else (None, None))
+        # A report-wide percentage must not silently omit source files that
+        # provide no data for this metric (for example, branch coverage).
+        results.append((None, None) if any(pair == (None, None) for pair in pairs) else
+                       (sum(pair[0] for pair in pairs), sum(pair[1] for pair in pairs)))
     if results == [(None, None), (None, None)]:
         raise ValueError
     return "LCOV", *results
+
+
+def _looks_like_lcov(text):
+    return (re.search(r"(?m)^SF:.+", text) is not None and
+            re.search(r"(?m)^(?:DA|BRDA|LF|LH|BRF|BRH):", text) is not None)
 
 
 def parse_project_coverage(project_files):
@@ -156,7 +198,8 @@ def parse_project_coverage(project_files):
     for file in files:
         name = PurePosixPath(file["path"]).name.lower()
         xml = bool(re.fullmatch(r"(?:jacoco|coverage|cobertura)[^/]*\.xml", name))
-        if not (xml or name == "lcov.info" or name.endswith(".lcov")):
+        if not (xml or name == "lcov.info" or name.endswith(".lcov") or
+                name.endswith(".info") and _looks_like_lcov(file["text"])):
             continue
         try:
             if xml:
