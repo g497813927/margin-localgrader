@@ -38,8 +38,10 @@ def test_save_reload_private_settings_only(store):
     assert result.json() == {"workspace": data, "saved": True}
     assert client.get("/api/workspace").json() == result.json()
     path = store.directory / store.filename
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(store.directory.stat().st_mode) == 0o700
+    # Windows uses ACLs; st_mode does not report POSIX owner-only permissions.
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(store.directory.stat().st_mode) == 0o700
     assert json.loads(path.read_text()) == data
     assert len(list(store.directory.iterdir())) == 1
 

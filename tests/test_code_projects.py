@@ -18,7 +18,15 @@ def zipped(entries):
         warnings.simplefilter("ignore", UserWarning)
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in entries:
-                archive.writestr(name, data)
+                if isinstance(name, str):
+                    # Preserve hostile names verbatim: ZipInfo(name) would normalize
+                    # backslashes to forward slashes when the writer runs on Windows.
+                    entry = zipfile.ZipInfo()
+                    entry.filename = entry.orig_filename = name
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                else:
+                    entry = name
+                archive.writestr(entry, data)
     return buffer.getvalue()
 
 
@@ -47,8 +55,12 @@ def test_multifile_project_keeps_paths_whitespace_and_deterministic_evidence(suf
 @pytest.mark.parametrize("path", ["../escape.py", "/etc/passwd", "C:/secret.py", "a/../x.py", "a//b.py", "a\\b.py", "file.py:secret", "x/CON.txt", "x/trailing. /a.py", "x/NUL", "e\u0301.py", "x\n.py"])
 @pytest.mark.parametrize("make,suffix", [(zipped, ".zip"), (tarred, ".tar")])
 def test_unsafe_names_reject_entire_archive(path, make, suffix):
+    data = make([("safe.py", b"pass"), (path, b"pass")])
+    if make is zipped:
+        # Both ZIP headers must still contain the raw name that is under test.
+        assert data.count(path.encode("utf-8")) == 2
     with pytest.raises(cp.ProjectError):
-        cp.extract_project("x" + suffix, make([("safe.py", b"pass"), (path, b"pass")]))
+        cp.extract_project("x" + suffix, data)
 
 
 def test_zip_nul_name_rejected_from_original_metadata():

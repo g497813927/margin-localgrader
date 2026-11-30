@@ -153,7 +153,11 @@ def test_local_endpoint_ignores_docker_context(monkeypatch):
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_CONTEXT", "ssh-production")
     monkeypatch.setattr(Path, "is_socket", lambda _: True)
-    assert ag._endpoint().startswith("unix://")
+    endpoint = ag._endpoint()
+    if os.name == "nt":
+        assert endpoint == "npipe:////./pipe/docker_engine"
+    else:
+        assert endpoint.startswith("unix://")
 
 
 def test_child_environment_has_no_credentials_proxies_or_exporters(monkeypatch):
