@@ -313,10 +313,10 @@ def test_python_sibling_src_preserves_standalone_test_helpers(tmp_path, test_pat
 
 @pytest.mark.parametrize("test_kind", ["standalone", "namespace", "package"])
 @pytest.mark.parametrize("coverage", [False, True])
-def test_python_sibling_src_precedes_root_without_shadowing_selected_tests(tmp_path, test_kind, coverage):
+@pytest.mark.parametrize("source_package", [False, True])
+def test_python_sibling_src_precedes_root_without_shadowing_selected_tests(tmp_path, test_kind, coverage, source_package):
     helper = "helper" if test_kind == "standalone" else ".helper"
     project = [
-        {"path": "src/story/__init__.py", "text": ""},
         {"path": "src/story/engine.py", "text": "VALUE = 9\n"},
         {"path": "story/__init__.py", "text": "raise AssertionError('WRONG_APPLICATION_ROOT')\n"},
         {"path": "story/engine.py", "text": "VALUE = -1\n"},
@@ -331,6 +331,8 @@ class Check(unittest.TestCase):
         self.assertEqual((VALUE, deferred, HELPER), (9, 9, 4))
 '''},
     ]
+    if source_package:
+        project.append({"path": "src/story/__init__.py", "text": ""})
     if test_kind == "package":
         # Initializers may import both application code and selected tests eagerly.
         project.append({"path": "tests/__init__.py", "text":
@@ -344,6 +346,60 @@ class Check(unittest.TestCase):
         assert result.stdout.count("SELECTED_INIT") == 1
     if coverage:
         assert "src/story/engine.py executed lines: 1" in result.stdout
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+def test_python_selected_namespace_stays_anchored_across_multiple_loads(tmp_path, coverage):
+    project = [
+        {"path": "src/tests/test_second.py", "text": "raise AssertionError('UNSELECTED_TEST')\n"},
+        {"path": "tests/helper.py", "text": "VALUE = 4\n"},
+    ]
+    paths = ["tests/test_first.py", "tests/test_second.py"]
+    for path in paths:
+        project.append({"path": path, "text": '''import unittest
+from .helper import VALUE
+class Check(unittest.TestCase):
+    def test_selected(self):
+        from .helper import VALUE as deferred
+        self.assertEqual((VALUE, deferred), (4, 4))
+'''})
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 2 tests" in result.stderr
+    assert "tests.test_first.Check" in result.stderr
+    assert "tests.test_second.Check" in result.stderr
+    assert "UNSELECTED_TEST" not in result.stderr
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("test_package", [False, True])
+def test_python_mixed_import_policies_isolate_deferred_imports(tmp_path, reverse, test_package):
+    project = [
+        {"path": "src/story/__init__.py", "text": "VALUE = 11\n"},
+        {"path": "story/__init__.py", "text": "VALUE = 3\n"},
+        {"path": "tests/helper.py", "text": "EXPECTED = 11\n"},
+        {"path": "tests/test_named.py", "text": '''import unittest
+from .helper import EXPECTED
+class Check(unittest.TestCase):
+    def test_source(self):
+        from story import VALUE
+        self.assertEqual(VALUE, EXPECTED)
+'''},
+        {"path": "test_standalone.py", "text": '''import unittest
+class Check(unittest.TestCase):
+    def test_local_helper(self):
+        from story import VALUE
+        self.assertEqual(VALUE, 3)
+'''},
+    ]
+    if test_package:
+        project.append({"path": "tests/__init__.py", "text": ""})
+    paths = ["tests/test_named.py", "test_standalone.py"]
+    result = _run_synthetic_python(tmp_path, project, paths[::-1] if reverse else paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "src/story/__init__.py executed lines: 1" in result.stdout
+    assert "\nstory/__init__.py executed lines: 1" in result.stdout
 
 
 @pytest.mark.parametrize("test_package", [False, True])

@@ -173,9 +173,10 @@ def _script(runtime_id, files, paths, coverage):
         for path in paths:
             parent, base, module = _python_import_context(path, known, known[path])
             source = _python_sibling_source(path, known)
-            # Packaged tests can share a parent while using different sibling
-            # source trees. Their imported modules must remain isolated too.
-            groups.setdefault((parent, source), []).append(root + path)
+            # Keep both source trees and import policies isolated: a standalone
+            # test's local helpers may intentionally override the source tree.
+            local_helpers_first = source is not None and base is not None and module is None
+            groups.setdefault((parent, source, local_helpers_first), []).append(root + path)
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
             if source is not None:
@@ -186,6 +187,25 @@ if COVERAGE:
     # Keep the helper privately without reserving a student's package name.
     sys.modules.pop("trace", None)
 sys.path.insert(0, "/work/project")
+
+class PriorityRoots:
+    roots = ()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if path is not None:
+            return None
+        # Resolve each preferred root separately: PathFinder otherwise allows
+        # a later regular package to replace an earlier namespace package.
+        for root in self.roots:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, [root])
+            if spec is not None:
+                if spec.submodule_search_locations is not None:
+                    spec.submodule_search_locations = list(spec.submodule_search_locations)
+                return spec
+        return None
+
+priority_roots = PriorityRoots()
+sys.meta_path.insert(sys.meta_path.index(importlib.machinery.PathFinder), priority_roots)
 
 def import_selected(name, parent, source):
     sys.path.insert(0, parent)
@@ -198,6 +218,9 @@ def import_selected(name, parent, source):
             spec = importlib.machinery.PathFinder.find_spec(top, [parent])
             if spec is None:
                 raise ModuleNotFoundError(top)
+            if spec.submodule_search_locations is not None:
+                # Namespace paths must not expand into src after sys.path changes.
+                spec.submodule_search_locations = list(spec.submodule_search_locations)
             module = importlib.util.module_from_spec(spec)
             sys.modules[top] = module
             try:
@@ -210,6 +233,7 @@ def import_selected(name, parent, source):
 
 def load_selected(path, index):
     source = SOURCE_ROOTS.get(path)
+    priority_roots.roots = (source,) if source is not None else ()
     context = IMPORT_CONTEXTS.get(path)
     if context is not None:
         sys.path.insert(0, context[0])
@@ -228,6 +252,7 @@ def load_selected(path, index):
         return import_selected(".".join(parts), parent, source)
     if source is not None:
         sys.path.insert(0, source)
+        priority_roots.roots = (directory, source)
     sys.path.insert(0, directory)
     name = "margin_student_test_" + str(index)
     spec = importlib.util.spec_from_file_location(name, path)
@@ -264,7 +289,7 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:
             child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
-            labelled_groups = [(parent, paths) for (parent, _source), paths in groups.items()]
+            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers), paths in groups.items()]
             code = "import json, subprocess, sys\nGROUPS = " + repr(labelled_groups) + "\n"
             code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
             code += '''failed = False
