@@ -191,16 +191,38 @@ sys.path.insert(0, "/work/project")
 class PriorityRoots:
     roots = ()
 
+    def __init__(self):
+        self.namespaces = set()
+
     def find_spec(self, fullname, path=None, target=None):
         if path is not None:
-            return None
+            # Continue the policy only inside namespaces this finder created.
+            # Selected test anchors and ordinary packages keep their own paths.
+            if fullname.rpartition(".")[0] not in self.namespaces:
+                return None
+            roots = tuple(path)
+            search = roots
+        else:
+            roots = self.roots
+            search = (*roots, *sys.path)
         # Resolve each preferred root separately: PathFinder otherwise allows
         # a later regular package to replace an earlier namespace package.
-        for root in self.roots:
+        for root in roots:
             spec = importlib.machinery.PathFinder.find_spec(fullname, [root])
             if spec is not None:
                 if spec.submodule_search_locations is not None:
-                    spec.submodule_search_locations = list(spec.submodule_search_locations)
+                    locations = list(spec.submodule_search_locations)
+                    if spec.loader is None:
+                        self.namespaces.add(fullname)
+                        # Keep split namespace portions, but never let a later
+                        # regular package replace the preferred namespace.
+                        for other in dict.fromkeys(search):
+                            portion = importlib.machinery.PathFinder.find_spec(fullname, [other])
+                            if portion is not None and portion.loader is None:
+                                for location in portion.submodule_search_locations or ():
+                                    if location not in locations:
+                                        locations.append(location)
+                    spec.submodule_search_locations = locations
                 return spec
         return None
 

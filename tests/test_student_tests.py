@@ -371,6 +371,38 @@ class Check(unittest.TestCase):
     assert "UNSELECTED_TEST" not in result.stderr
 
 
+@pytest.mark.parametrize("test_kind", ["standalone", "namespace", "package"])
+def test_python_preferred_namespace_preserves_additional_portions(tmp_path, test_kind):
+    helper = "helper" if test_kind == "standalone" else ".helper"
+    project = [
+        {"path": "src/acme/core.py", "text": "VALUE = 11\n"},
+        {"path": "acme/plugin.py", "text": "VALUE = 3\n"},
+        {"path": "src/acme/feature/engine.py", "text": "VALUE = 7\n"},
+        {"path": "acme/feature/__init__.py", "text": "raise AssertionError('WRONG_NESTED_PACKAGE')\n"},
+        {"path": "src/acme/shared/core.py", "text": "VALUE = 5\n"},
+        {"path": "acme/shared/plugin.py", "text": "VALUE = 6\n"},
+        {"path": "tests/helper.py", "text": "VALUE = 1\n"},
+        {"path": "tests/test_split.py", "text": f'''import unittest
+from {helper} import VALUE as HELPER
+from acme.core import VALUE as CORE
+class Check(unittest.TestCase):
+    def test_split(self):
+        from acme.plugin import VALUE as PLUGIN
+        from acme.feature.engine import VALUE as ENGINE
+        from acme.shared.core import VALUE as SHARED_CORE
+        from acme.shared.plugin import VALUE as SHARED_PLUGIN
+        self.assertEqual((CORE, PLUGIN, HELPER, ENGINE, SHARED_CORE, SHARED_PLUGIN), (11, 3, 1, 7, 5, 6))
+'''},
+    ]
+    if test_kind == "package":
+        project.append({"path": "tests/__init__.py", "text": ""})
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_split.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+    assert "src/acme/core.py executed lines: 1" in result.stdout
+    assert "acme/plugin.py executed lines: 1" in result.stdout
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("test_package", [False, True])
 def test_python_mixed_import_policies_isolate_deferred_imports(tmp_path, reverse, test_package):
