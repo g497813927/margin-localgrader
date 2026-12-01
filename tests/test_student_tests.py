@@ -311,6 +311,41 @@ def test_python_sibling_src_preserves_standalone_test_helpers(tmp_path, test_pat
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("test_kind", ["standalone", "namespace", "package"])
+@pytest.mark.parametrize("coverage", [False, True])
+def test_python_sibling_src_precedes_root_without_shadowing_selected_tests(tmp_path, test_kind, coverage):
+    helper = "helper" if test_kind == "standalone" else ".helper"
+    project = [
+        {"path": "src/story/__init__.py", "text": ""},
+        {"path": "src/story/engine.py", "text": "VALUE = 9\n"},
+        {"path": "story/__init__.py", "text": "raise AssertionError('WRONG_APPLICATION_ROOT')\n"},
+        {"path": "story/engine.py", "text": "VALUE = -1\n"},
+        {"path": "src/tests/__init__.py", "text": "raise AssertionError('WRONG_TEST_ROOT')\n"},
+        {"path": "tests/helper.py", "text": "VALUE = 4\n"},
+        {"path": "tests/test_engine.py", "text": f'''import unittest
+from {helper} import VALUE as HELPER
+from story.engine import VALUE
+class Check(unittest.TestCase):
+    def test_source(self):
+        from story.engine import VALUE as deferred
+        self.assertEqual((VALUE, deferred, HELPER), (9, 9, 4))
+'''},
+    ]
+    if test_kind == "package":
+        # Initializers may import both application code and selected tests eagerly.
+        project.append({"path": "tests/__init__.py", "text":
+                        "print('SELECTED_INIT')\nfrom story.engine import VALUE\nassert VALUE == 9\nfrom . import test_engine\n"})
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_engine.py"], coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+    expected_name = "margin_student_test_0.Check" if test_kind == "standalone" else "tests.test_engine.Check"
+    assert expected_name in result.stderr
+    if test_kind == "package":
+        assert result.stdout.count("SELECTED_INIT") == 1
+    if coverage:
+        assert "src/story/engine.py executed lines: 1" in result.stdout
+
+
 @pytest.mark.parametrize("test_package", [False, True])
 @pytest.mark.parametrize("project_package", [False, True])
 def test_python_nearest_sibling_src_roots_remain_isolated(tmp_path, test_package, project_package):

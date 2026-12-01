@@ -180,22 +180,41 @@ def _script(runtime_id, files, paths, coverage):
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
             if source is not None:
                 sources[root + path] = root + source
-        worker = '''import importlib, importlib.util, os, sys, unittest
+        worker = '''import importlib, importlib.machinery, importlib.util, os, sys, unittest
 if COVERAGE:
     import trace as _coverage_trace
     # Keep the helper privately without reserving a student's package name.
     sys.modules.pop("trace", None)
 sys.path.insert(0, "/work/project")
 
-def load_selected(path, index):
-    source = SOURCE_ROOTS.get(path)
+def import_selected(name, parent, source):
+    sys.path.insert(0, parent)
     if source is not None:
         sys.path.insert(0, source)
+        # Pin the selected test package to its own root, even if src contains
+        # a package with the same name. Its initializer still imports from src.
+        top = name.split(".", 1)[0]
+        if top not in sys.modules:
+            spec = importlib.machinery.PathFinder.find_spec(top, [parent])
+            if spec is None:
+                raise ModuleNotFoundError(top)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[top] = module
+            try:
+                if spec.loader is not None:
+                    spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(top, None)
+                raise
+    return importlib.import_module(name)
+
+def load_selected(path, index):
+    source = SOURCE_ROOTS.get(path)
     context = IMPORT_CONTEXTS.get(path)
     if context is not None:
         sys.path.insert(0, context[0])
         if context[1] is not None:
-            return importlib.import_module(context[1])
+            return import_selected(context[1], context[0], source)
     directory = os.path.dirname(path)
     name = os.path.splitext(os.path.basename(path))[0]
     parts = [] if name == "__init__" else [name]
@@ -206,8 +225,9 @@ def load_selected(path, index):
     if parent != directory:
         # Normal import initializes parent packages and preserves identities if a
         # package initializer already imported this selected test module.
-        sys.path.insert(0, parent)
-        return importlib.import_module(".".join(parts))
+        return import_selected(".".join(parts), parent, source)
+    if source is not None:
+        sys.path.insert(0, source)
     sys.path.insert(0, directory)
     name = "margin_student_test_" + str(index)
     spec = importlib.util.spec_from_file_location(name, path)
