@@ -405,6 +405,37 @@ class Check(unittest.TestCase):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("test_package", [False, True])
+def test_python_selected_packages_do_not_share_colliding_import_caches(tmp_path, reverse, test_package):
+    project = [
+        {"path": "src/tests/__init__.py", "text": ""},
+        {"path": "src/tests/test_second.py", "text": "raise AssertionError('UNSELECTED_SECOND')\n"},
+        {"path": "checks/helper.py", "text": "VALUE = 1\n"},
+        {"path": "tests/helper.py", "text": "VALUE = 2\n"},
+        {"path": "checks/test_first.py", "text": '''import unittest
+from .helper import VALUE
+import tests
+class Check(unittest.TestCase):
+    def test_first(self): self.assertEqual(VALUE, 1)
+'''},
+        {"path": "tests/test_second.py", "text": '''import unittest
+from .helper import VALUE
+class Check(unittest.TestCase):
+    def test_second(self): self.assertEqual(VALUE, 2)
+'''},
+    ]
+    if test_package:
+        project.extend({"path": root + "/__init__.py", "text": ""} for root in ("checks", "tests"))
+    paths = ["checks/test_first.py", "tests/test_second.py"]
+    result = _run_synthetic_python(tmp_path, project, paths[::-1] if reverse else paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    assert "checks.test_first.Check" in result.stderr
+    assert "tests.test_second.Check" in result.stderr
+    assert "UNSELECTED_SECOND" not in result.stderr
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("test_package", [False, True])
 def test_python_mixed_import_policies_isolate_deferred_imports(tmp_path, reverse, test_package):
     project = [
         {"path": "src/story/__init__.py", "text": "VALUE = 11\n"},

@@ -176,7 +176,12 @@ def _script(runtime_id, files, paths, coverage):
             # Keep both source trees and import policies isolated: a standalone
             # test's local helpers may intentionally override the source tree.
             local_helpers_first = source is not None and base is not None and module is None
-            groups.setdefault((parent, source, local_helpers_first), []).append(root + path)
+            anchor = None
+            if source is not None and not local_helpers_first:
+                # One selected package must not cache a source-side namesake
+                # of another selected package before its own anchor is loaded.
+                anchor = module.split(".", 1)[0] if module is not None else PurePosixPath(path).relative_to(parent).parts[0]
+            groups.setdefault((parent, source, local_helpers_first, anchor), []).append(root + path)
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
             if source is not None:
@@ -311,7 +316,7 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:
             child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
-            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers), paths in groups.items()]
+            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers, _anchor), paths in groups.items()]
             code = "import json, subprocess, sys\nGROUPS = " + repr(labelled_groups) + "\n"
             code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
             code += '''failed = False
