@@ -267,7 +267,10 @@ def import_selected(name, parent, source, helper=None):
                 locations = list(spec.submodule_search_locations)
                 if spec.loader is None:
                     portion = importlib.machinery.PathFinder.find_spec(top, [source])
-                    if portion is not None and portion.loader is None:
+                    # The selected namespace owns its identity and helpers.
+                    # Also expose source-only children of a regular package,
+                    # without executing that shadowed package's initializer.
+                    if portion is not None and portion.submodule_search_locations is not None:
                         locations.extend(location for location in portion.submodule_search_locations or () if location not in locations)
                     priority_roots.namespaces.add(top)
                 spec.submodule_search_locations = locations

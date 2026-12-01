@@ -222,7 +222,8 @@ class Check(unittest.TestCase):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("regular_decoy", [False, True])
-def test_python_selected_namespace_shares_source_without_losing_tests(tmp_path, reverse, regular_decoy):
+@pytest.mark.parametrize("source_package", [False, True])
+def test_python_selected_namespace_shares_source_without_losing_tests(tmp_path, reverse, regular_decoy, source_package):
     imports = ["from acme.core import VALUE as CORE", "from .helper import VALUE as HELPER"]
     project = [
         {"path": "src/acme/core.py", "text": "VALUE = 9\n"},
@@ -237,6 +238,8 @@ class Check(unittest.TestCase):
         self.assertEqual((CORE, HELPER, VALUE, DEFERRED_HELPER), (9, 4, 9, 4))
 '''},
     ]
+    if source_package:
+        project.append({"path": "src/acme/__init__.py", "text": "raise AssertionError('SHADOWED_SOURCE_INITIALIZER')\n"})
     if regular_decoy:
         project.append({"path": "src/acme/tests/__init__.py", "text": "raise AssertionError('WRONG_NESTED_PACKAGE')\n"})
     result = _run_synthetic_python(tmp_path, project, ["acme/tests/test_core.py"], coverage=True)
