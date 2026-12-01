@@ -108,6 +108,19 @@ def _java_package(text):
     return ""
 
 
+def _python_uses_own_namespace(text, module):
+    top = module.split(".", 1)[0]
+    try:
+        for node in ast.walk(ast.parse(text)):
+            names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                     else [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else [])
+            if any(name == top or name.startswith(top + ".") for name in names):
+                return True
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+    return False
+
+
 def _python_import_context(path, known, text):
     """Infer conventional roots without executing or retrying submitted imports."""
     file = PurePosixPath(path)
@@ -138,10 +151,9 @@ def _python_import_context(path, known, text):
         relative = any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(ast.parse(text)))
     except (SyntaxError, ValueError, RecursionError):
         relative = False  # The real loader will report invalid Python normally.
-    if relative:
-        context = namespace(base)
-        if context is not None:
-            return context
+    context = namespace(base)
+    if context is not None and (relative or _python_uses_own_namespace(text, context[2])):
+        return context
     # A plain standalone file keeps its directory first for sibling imports.
     return str(file.parent), str(base), None
 
@@ -172,19 +184,22 @@ def _script(runtime_id, files, paths, coverage):
         # Distinct source roots may contain identically named packages. Keep
         # their module caches isolated, including imports deferred until a test.
         known = {file["path"]: file["text"] for file in files}
-        groups, contexts, sources = {}, {}, {}
+        groups, contexts, sources, helpers = {}, {}, {}, {}
         for path in paths:
             parent, base, module = _python_import_context(path, known, known[path])
             source = _python_sibling_source(path, known)
             # Keep both source trees and import policies isolated: a standalone
             # test's local helpers may intentionally override the source tree.
             local_helpers_first = source is not None and base is not None and module is None
+            helper = str(PurePosixPath(path).parent) if module is not None and _python_uses_own_namespace(known[path], module) else None
             anchor = None
-            if source is not None and not local_helpers_first:
+            if source is not None and (module is not None or base is None):
                 # One selected package must not cache a source-side namesake
                 # of another selected package before its own anchor is loaded.
                 anchor = module.split(".", 1)[0] if module is not None else PurePosixPath(path).relative_to(parent).parts[0]
-            groups.setdefault((parent, source, local_helpers_first, anchor), []).append(root + path)
+            groups.setdefault((parent, source, local_helpers_first, anchor, helper), []).append(root + path)
+            if helper is not None:
+                helpers[root + path] = root + helper
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
             if source is not None:
@@ -237,7 +252,7 @@ class PriorityRoots:
 priority_roots = PriorityRoots()
 sys.meta_path.insert(sys.meta_path.index(importlib.machinery.PathFinder), priority_roots)
 
-def import_selected(name, parent, source):
+def import_selected(name, parent, source, helper=None):
     sys.path.insert(0, parent)
     if source is not None:
         sys.path.insert(0, source)
@@ -249,8 +264,13 @@ def import_selected(name, parent, source):
             if spec is None:
                 raise ModuleNotFoundError(top)
             if spec.submodule_search_locations is not None:
-                # Namespace paths must not expand into src after sys.path changes.
-                spec.submodule_search_locations = list(spec.submodule_search_locations)
+                locations = list(spec.submodule_search_locations)
+                if spec.loader is None:
+                    portion = importlib.machinery.PathFinder.find_spec(top, [source])
+                    if portion is not None and portion.loader is None:
+                        locations.extend(location for location in portion.submodule_search_locations or () if location not in locations)
+                    priority_roots.namespaces.add(top)
+                spec.submodule_search_locations = locations
             module = importlib.util.module_from_spec(spec)
             sys.modules[top] = module
             try:
@@ -259,6 +279,10 @@ def import_selected(name, parent, source):
             except BaseException:
                 sys.modules.pop(top, None)
                 raise
+    if helper is not None:
+        sys.path.insert(0, helper)
+        if source is not None:
+            priority_roots.roots = (helper, source)
     return importlib.import_module(name)
 
 def load_selected(path, index):
@@ -268,7 +292,7 @@ def load_selected(path, index):
     if context is not None:
         sys.path.insert(0, context[0])
         if context[1] is not None:
-            return import_selected(context[1], context[0], source)
+            return import_selected(context[1], context[0], source, HELPER_ROOTS.get(path))
     directory = os.path.dirname(path)
     name = os.path.splitext(os.path.basename(path))[0]
     parts = [] if name == "__init__" else [name]
@@ -314,12 +338,12 @@ raise SystemExit(0 if result.wasSuccessful() else 1)
 '''
         all_paths = [root + path for path in paths]
         header = ("COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts)
-                  + "\nSOURCE_ROOTS = " + repr(sources) + "\n")
+                  + "\nSOURCE_ROOTS = " + repr(sources) + "\nHELPER_ROOTS = " + repr(helpers) + "\n")
         if len(groups) == 1:
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:
             child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
-            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers, _anchor), paths in groups.items()]
+            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers, _anchor, _helper), paths in groups.items()]
             code = "import json, subprocess, sys\nGROUPS = " + repr(labelled_groups) + "\n"
             code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
             code += '''failed = False

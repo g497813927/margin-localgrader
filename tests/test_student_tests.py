@@ -199,6 +199,52 @@ class Check(unittest.TestCase):
     assert "test_value.py executed lines:" not in result.stdout
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("source_package", [False, True])
+def test_python_absolute_namespace_keeps_selected_and_bare_helpers(tmp_path, reverse, source_package):
+    imports = ["from checks.helper import VALUE as QUALIFIED", "from helper import VALUE as BARE"]
+    project = [
+        {"path": "checks/helper.py", "text": "VALUE = 4\n"},
+        {"path": "src/checks/helper.py", "text": "raise AssertionError('WRONG_HELPER')\n"},
+        {"path": "checks/test_value.py", "text": "import unittest\n" + "\n".join(imports[::-1] if reverse else imports) + '''
+class Check(unittest.TestCase):
+    def test_helpers(self):
+        from checks.helper import VALUE
+        self.assertEqual((QUALIFIED, BARE, VALUE), (4, 4, 4))
+'''},
+    ]
+    if source_package:
+        project.append({"path": "src/checks/__init__.py", "text": "raise AssertionError('WRONG_PACKAGE')\n"})
+    result = _run_synthetic_python(tmp_path, project, ["checks/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "checks.test_value.Check" in result.stderr
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("regular_decoy", [False, True])
+def test_python_selected_namespace_shares_source_without_losing_tests(tmp_path, reverse, regular_decoy):
+    imports = ["from acme.core import VALUE as CORE", "from .helper import VALUE as HELPER"]
+    project = [
+        {"path": "src/acme/core.py", "text": "VALUE = 9\n"},
+        {"path": "src/acme/tests/helper.py", "text": "raise AssertionError('WRONG_HELPER')\n"},
+        {"path": "src/acme/tests/test_core.py", "text": "raise AssertionError('UNSELECTED_TEST')\n"},
+        {"path": "acme/tests/helper.py", "text": "VALUE = 4\n"},
+        {"path": "acme/tests/test_core.py", "text": "import unittest\n" + "\n".join(imports[::-1] if reverse else imports) + '''
+class Check(unittest.TestCase):
+    def test_shared_namespace(self):
+        from acme.core import VALUE
+        from acme.tests.helper import VALUE as DEFERRED_HELPER
+        self.assertEqual((CORE, HELPER, VALUE, DEFERRED_HELPER), (9, 4, 9, 4))
+'''},
+    ]
+    if regular_decoy:
+        project.append({"path": "src/acme/tests/__init__.py", "text": "raise AssertionError('WRONG_NESTED_PACKAGE')\n"})
+    result = _run_synthetic_python(tmp_path, project, ["acme/tests/test_core.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "acme.tests.test_core.Check" in result.stderr
+    assert "src/acme/core.py executed lines: 1" in result.stdout
+
+
 def test_python_duplicate_namespace_roots_remain_isolated(tmp_path):
     project, paths = [], []
     for base, value in (("one/src/", 11), ("two/src/", 22)):
