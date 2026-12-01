@@ -151,13 +151,16 @@ def _python_sibling_source(path, known):
     file = PurePosixPath(path)
     for parent in file.parents:
         source = parent / "src"
+        # An explicit package named src must retain qualified imports, but it
+        # need not hide an outer conventional application source tree.
+        if str(source / "__init__.py") in known:
+            continue
         # Tests already inside src use the existing namespace/package context.
         if source in file.parents:
             return None
         prefix = str(source) + "/"
         if any(name.startswith(prefix) and name.endswith(".py") for name in known):
-            # An explicit package named src must retain its qualified imports.
-            return None if str(source / "__init__.py") in known else str(source)
+            return str(source)
     return None
 
 

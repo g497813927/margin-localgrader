@@ -511,6 +511,26 @@ class Check(unittest.TestCase):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("path", ["tests/test_story.py", "tests/src/test_story.py"])
+def test_python_explicit_src_helper_does_not_hide_outer_source(tmp_path, path):
+    project = [
+        {"path": "src/story.py", "text": "VALUE = 9\n"},
+        {"path": "tests/src/__init__.py", "text": ""},
+        {"path": "tests/src/helper.py", "text": "VALUE = 4\n"},
+        {"path": path, "text": '''import unittest
+from src.helper import VALUE as HELPER
+from story import VALUE
+class Check(unittest.TestCase):
+    def test_both_imports(self): self.assertEqual((VALUE, HELPER), (9, 4))
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [path], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+    assert "src/story.py executed lines: 1" in result.stdout
+    assert "tests/src/helper.py executed lines: 1" in result.stdout
+
+
 def test_python_namespace_import_error_is_not_retried(tmp_path):
     path = "src/acme/tests/test_value.py"
     project = [{"path": path, "text": "print('SYNTHETIC_IMPORT_ONCE', flush=True)\nfrom ..missing import VALUE\n"}]
