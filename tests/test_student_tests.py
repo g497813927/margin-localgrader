@@ -199,10 +199,76 @@ class Check(unittest.TestCase):
     assert "test_value.py executed lines:" not in result.stdout
 
 
+@pytest.mark.parametrize("location", ["sibling", "root", "qualified_sibling_package", "stdlib"])
+def test_python_matching_directory_import_can_remain_standalone(tmp_path, location):
+    directory = "unittest" if location == "stdlib" else "calculator"
+    path = directory + "/test_value.py"
+    text = "import unittest\n"
+    project = []
+    if location == "qualified_sibling_package":
+        project.extend([
+            {"path": "calculator/calculator/__init__.py", "text": ""},
+            {"path": "calculator/calculator/core.py", "text": "VALUE = 9\n"},
+            {"path": "calculator/core.py", "text": "raise AssertionError('WRONG_NAMESPACE')\n"},
+        ])
+        text += "import calculator.core\n"
+    elif location != "stdlib":
+        source = "calculator/calculator.py" if location == "sibling" else "calculator.py"
+        project.append({"path": source, "text": "VALUE = 9\n"})
+        text += "import calculator\n"
+    else:
+        project.append({"path": "unittest/mock.py", "text": "raise AssertionError('WRONG_NAMESPACE')\n"})
+        text += "from unittest.mock import Mock\n"
+    expression = ("Mock is not None" if location == "stdlib" else
+                  "calculator.core.VALUE == 9" if location == "qualified_sibling_package" else "calculator.VALUE == 9")
+    text += "class Check(unittest.TestCase):\n def test_value(self): self.assertTrue(" + expression + ")\n"
+    project.append({"path": path, "text": text})
+    result = _run_synthetic_python(tmp_path, project, [path])
+    assert result.returncode == 0, result.stderr
+    assert "margin_student_test_0.Check" in result.stderr
+
+
+def test_python_existing_src_package_does_not_gain_bare_helper_precedence(tmp_path):
+    project = [
+        {"path": "src/acme/__init__.py", "text": ""},
+        {"path": "src/acme/core.py", "text": "from utils import VALUE\n"},
+        {"path": "src/utils.py", "text": "VALUE = 9\n"},
+        {"path": "src/acme/tests/utils.py", "text": "raise AssertionError('WRONG_TEST_HELPER')\n"},
+        {"path": "src/acme/tests/test_core.py", "text": "import unittest\nfrom acme.core import VALUE\nclass Check(unittest.TestCase):\n def test_value(self): self.assertEqual(VALUE, 9)\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["src/acme/tests/test_core.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "acme.tests.test_core.Check" in result.stderr
+    assert "src/utils.py executed lines: 1" in result.stdout
+
+
+def test_python_promoted_namespace_helpers_apply_during_eager_initialization(tmp_path):
+    project = [
+        {"path": "checks/__init__.py", "text": "print('SELECTED_INIT')\nfrom .nested import test_value\n"},
+        {"path": "checks/nested/helper.py", "text": "VALUE = 4\n"},
+        {"path": "src/helper.py", "text": "raise AssertionError('WRONG_BARE_HELPER')\n"},
+        {"path": "checks/nested/test_value.py", "text": '''import unittest
+from checks.nested.helper import VALUE as QUALIFIED
+from helper import VALUE as BARE
+class Check(unittest.TestCase):
+    def test_helpers(self):
+        import checks
+        self.assertIs(checks.nested.test_value.Check, Check)
+        self.assertEqual((QUALIFIED, BARE), (4, 4))
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["checks/nested/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "checks.nested.test_value.Check" in result.stderr
+    assert result.stdout.count("SELECTED_INIT") == 1
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("source_package", [False, True])
-def test_python_absolute_namespace_keeps_selected_and_bare_helpers(tmp_path, reverse, source_package):
-    imports = ["from checks.helper import VALUE as QUALIFIED", "from helper import VALUE as BARE"]
+@pytest.mark.parametrize("from_package", [False, True])
+def test_python_absolute_namespace_keeps_selected_and_bare_helpers(tmp_path, reverse, source_package, from_package):
+    qualified = "from checks import helper\nQUALIFIED = helper.VALUE" if from_package else "from checks.helper import VALUE as QUALIFIED"
+    imports = [qualified, "from helper import VALUE as BARE"]
     project = [
         {"path": "checks/helper.py", "text": "VALUE = 4\n"},
         {"path": "src/checks/helper.py", "text": "raise AssertionError('WRONG_HELPER')\n"},
@@ -450,6 +516,67 @@ class Check(unittest.TestCase):
     assert "Ran 1 test" in result.stderr
     assert "src/acme/core.py executed lines: 1" in result.stdout
     assert "acme/plugin.py executed lines: 1" in result.stdout
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+def test_python_preferred_namespace_does_not_hide_standard_library(tmp_path, coverage):
+    project = [
+        {"path": "src/csv/rows.py", "text": "VALUE = 1\n"},
+        {"path": "tests/json/helper.py", "text": "VALUE = 2\n"},
+        {"path": "tests/test_stdlib.py", "text": '''import unittest
+class Check(unittest.TestCase):
+    def test_standard_library(self):
+        import csv, json
+        self.assertEqual(list(csv.reader(['a,b'])), [['a', 'b']])
+        self.assertEqual(json.loads('{"value": 3}'), {'value': 3})
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_stdlib.py"], coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+
+
+@pytest.mark.parametrize("regular_package", [False, True])
+def test_python_real_source_modules_keep_standard_library_name_precedence(tmp_path, regular_package):
+    location = "src/csv/__init__.py" if regular_package else "src/csv.py"
+    project = [
+        {"path": location, "text": "VALUE = 11\n"},
+        {"path": "tests/test_stdlib_name.py", "text": '''import unittest
+class Check(unittest.TestCase):
+    def test_source_module(self):
+        import csv
+        self.assertEqual(csv.VALUE, 11)
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_stdlib_name.py"])
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("source_package", [False, True])
+@pytest.mark.parametrize("depth", ["tests", "tests/nested"])
+def test_python_selected_nested_namespaces_preserve_regular_source_children(tmp_path, source_package, depth):
+    directory = "acme/" + depth
+    project = [
+        {"path": "src/" + directory + "/support.py", "text": "VALUE = 11\n"},
+        {"path": "src/" + directory + "/__init__.py", "text": "raise AssertionError('SHADOWED_NESTED_INITIALIZER')\n"},
+        {"path": "src/" + directory + "/helper.py", "text": "raise AssertionError('WRONG_HELPER')\n"},
+        {"path": "src/" + directory + "/test_value.py", "text": "raise AssertionError('UNSELECTED_TEST')\n"},
+        {"path": directory + "/helper.py", "text": "VALUE = 4\n"},
+        {"path": directory + "/test_value.py", "text": '''import unittest
+from .support import VALUE as SUPPORT
+from .helper import VALUE as HELPER
+class Check(unittest.TestCase):
+    def test_shared_children(self):
+        from .support import VALUE
+        self.assertEqual((SUPPORT, HELPER, VALUE), (11, 4, 11))
+'''},
+    ]
+    if source_package:
+        project.append({"path": "src/acme/__init__.py", "text": "raise AssertionError('SHADOWED_TOP_INITIALIZER')\n"})
+    result = _run_synthetic_python(tmp_path, project, [directory + "/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "src/" + directory + "/support.py executed lines: 1" in result.stdout
+    assert "Ran 1 test" in result.stderr
 
 
 @pytest.mark.parametrize("reverse", [False, True])

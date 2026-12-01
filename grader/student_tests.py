@@ -4,6 +4,7 @@ from pathlib import PurePosixPath
 import keyword
 import re
 import shlex
+import sys
 import unicodedata
 
 from . import autograde
@@ -108,20 +109,32 @@ def _java_package(text):
     return ""
 
 
-def _python_uses_own_namespace(text, module):
+def _python_uses_own_namespace(text, module, known, base, directory):
     top = module.split(".", 1)[0]
+    # A matching directory name alone is not evidence of a namespace import.
+    # Preserve ordinary standalone imports of local modules and stdlib names.
+    if top in sys.stdlib_module_names or any(str(path) in known for path in (
+        base / (top + ".py"), directory / (top + ".py"), directory / top / "__init__.py",
+    )):
+        return False
     try:
         for node in ast.walk(ast.parse(text)):
             names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
-                     else [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else [])
-            if any(name == top or name.startswith(top + ".") for name in names):
-                return True
+                     else [node.module or "", *((node.module or "") + "." + alias.name for alias in node.names)]
+                     if isinstance(node, ast.ImportFrom) and not node.level else [])
+            for name in names:
+                if not name.startswith(top + "."):
+                    continue
+                target = base.joinpath(*name.split("."))
+                prefix = str(target) + "/"
+                if str(target) + ".py" in known or any(path.startswith(prefix) and path.endswith(".py") for path in known):
+                    return True
     except (SyntaxError, ValueError, RecursionError):
         pass
     return False
 
 
-def _python_import_context(path, known, text):
+def _python_import_context(path, known, text, *, promote_absolute=True):
     """Infer conventional roots without executing or retrying submitted imports."""
     file = PurePosixPath(path)
 
@@ -152,7 +165,7 @@ def _python_import_context(path, known, text):
     except (SyntaxError, ValueError, RecursionError):
         relative = False  # The real loader will report invalid Python normally.
     context = namespace(base)
-    if context is not None and (relative or _python_uses_own_namespace(text, context[2])):
+    if context is not None and (relative or promote_absolute and _python_uses_own_namespace(text, context[2], known, base, file.parent)):
         return context
     # A plain standalone file keeps its directory first for sibling imports.
     return str(file.parent), str(base), None
@@ -191,7 +204,13 @@ def _script(runtime_id, files, paths, coverage):
             # Keep both source trees and import policies isolated: a standalone
             # test's local helpers may intentionally override the source tree.
             local_helpers_first = source is not None and base is not None and module is None
-            helper = str(PurePosixPath(path).parent) if module is not None and _python_uses_own_namespace(known[path], module) else None
+            helper = None
+            if module is not None:
+                _old_parent, old_base, old_module = _python_import_context(path, known, known[path], promote_absolute=False)
+                # Only newly promoted standalone tests retain bare helpers.
+                # Existing named imports must keep their original source root.
+                if old_base is not None and old_module is None:
+                    helper = str(PurePosixPath(path).parent)
             anchor = None
             if source is not None and (module is not None or base is None):
                 # One selected package must not cache a source-side namesake
@@ -216,16 +235,24 @@ class PriorityRoots:
 
     def __init__(self):
         self.namespaces = set()
+        self.selected_namespaces = set()
 
     def find_spec(self, fullname, path=None, target=None):
+        selected = False
         if path is not None:
             # Continue the policy only inside namespaces this finder created.
-            # Selected test anchors and ordinary packages keep their own paths.
-            if fullname.rpartition(".")[0] not in self.namespaces:
+            # Ordinary packages keep their own paths.
+            parent = fullname.rpartition(".")[0]
+            if parent not in self.namespaces:
                 return None
+            selected = parent in self.selected_namespaces
             roots = tuple(path)
             search = roots
         else:
+            # Standard path resolution lets real modules/packages override the
+            # stdlib, but does not let an incidental namespace directory do so.
+            if fullname in sys.stdlib_module_names:
+                return None
             roots = self.roots
             search = (*roots, *sys.path)
         # Resolve each preferred root separately: PathFinder otherwise allows
@@ -237,11 +264,16 @@ class PriorityRoots:
                     locations = list(spec.submodule_search_locations)
                     if spec.loader is None:
                         self.namespaces.add(fullname)
+                        if selected:
+                            self.selected_namespaces.add(fullname)
                         # Keep split namespace portions, but never let a later
-                        # regular package replace the preferred namespace.
+                        # regular package replace the preferred namespace. A
+                        # selected test namespace also exposes source children
+                        # without executing the shadowed package initializer.
                         for other in dict.fromkeys(search):
                             portion = importlib.machinery.PathFinder.find_spec(fullname, [other])
-                            if portion is not None and portion.loader is None:
+                            if (portion is not None and portion.submodule_search_locations is not None
+                                    and (portion.loader is None or selected)):
                                 for location in portion.submodule_search_locations or ():
                                     if location not in locations:
                                         locations.append(location)
@@ -256,6 +288,13 @@ def import_selected(name, parent, source, helper=None):
     sys.path.insert(0, parent)
     if source is not None:
         sys.path.insert(0, source)
+    if helper is not None:
+        # Initializers can eagerly import the selected test; establish the
+        # same helper policy before running any of that package's code.
+        sys.path.insert(0, helper)
+        if source is not None:
+            priority_roots.roots = (helper, source)
+    if source is not None:
         # Pin the selected test package to its own root, even if src contains
         # a package with the same name. Its initializer still imports from src.
         top = name.split(".", 1)[0]
@@ -273,6 +312,7 @@ def import_selected(name, parent, source, helper=None):
                     if portion is not None and portion.submodule_search_locations is not None:
                         locations.extend(location for location in portion.submodule_search_locations or () if location not in locations)
                     priority_roots.namespaces.add(top)
+                    priority_roots.selected_namespaces.add(top)
                 spec.submodule_search_locations = locations
             module = importlib.util.module_from_spec(spec)
             sys.modules[top] = module
@@ -282,10 +322,6 @@ def import_selected(name, parent, source, helper=None):
             except BaseException:
                 sys.modules.pop(top, None)
                 raise
-    if helper is not None:
-        sys.path.insert(0, helper)
-        if source is not None:
-            priority_roots.roots = (helper, source)
     return importlib.import_module(name)
 
 def load_selected(path, index):
