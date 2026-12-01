@@ -274,6 +274,89 @@ def test_python_standalone_roots_isolate_same_named_helpers(tmp_path):
     assert "Python test root: one" in result.stdout and "Python test root: two" in result.stdout
 
 
+@pytest.mark.parametrize("source_package", [False, True])
+@pytest.mark.parametrize("test_package", [False, True])
+def test_python_tests_import_sibling_src_with_coverage(tmp_path, source_package, test_package):
+    project = [
+        {"path": "src/story/engine.py", "text": "def route(choice):\n return choice.upper()\n"},
+        {"path": "tests/test_engine.py", "text": '''import unittest
+from story.engine import route
+class Check(unittest.TestCase):
+    def test_route(self):
+        from story.engine import route as deferred
+        self.assertEqual(route('forest'), 'FOREST')
+        self.assertIs(route, deferred)
+'''},
+    ]
+    if source_package:
+        project.append({"path": "src/story/__init__.py", "text": ""})
+    if test_package:
+        project.append({"path": "tests/__init__.py", "text": ""})
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_engine.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+    assert "src/story/engine.py executed lines: 1, 2" in result.stdout
+
+
+@pytest.mark.parametrize("test_path", ["test_engine.py", "tests/nested/test_engine.py"])
+def test_python_sibling_src_preserves_standalone_test_helpers(tmp_path, test_path):
+    directory = test_path.rsplit("/", 1)[0] + "/" if "/" in test_path else ""
+    project = [
+        {"path": "src/engine.py", "text": "VALUE = 8\n"},
+        {"path": "src/helper.py", "text": "VALUE = -1\n"},
+        {"path": directory + "helper.py", "text": "VALUE = 4\n"},
+        {"path": test_path, "text": "import unittest\nfrom engine import VALUE\nfrom helper import VALUE as OTHER\nclass Check(unittest.TestCase):\n def test_values(self): self.assertEqual((VALUE, OTHER), (8, 4))\n"},
+    ]
+    result = _run_synthetic_python(tmp_path, project, [test_path])
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("test_package", [False, True])
+@pytest.mark.parametrize("project_package", [False, True])
+def test_python_nearest_sibling_src_roots_remain_isolated(tmp_path, test_package, project_package):
+    project = [{"path": "src/story/engine.py", "text": "VALUE = -1\n"}]
+    paths = []
+    for root, value in (("one", 11), ("two", 22)):
+        path = root + "/tests/test_engine.py"
+        paths.append(path)
+        project.extend([
+            {"path": root + "/src/story/engine.py", "text": f"VALUE = {value}\n"},
+            {"path": path, "text": f'''import unittest
+from story.engine import VALUE
+class Check(unittest.TestCase):
+    def test_value(self):
+        from story.engine import VALUE as deferred
+        self.assertEqual((VALUE, deferred), ({value}, {value}))
+'''},
+        ])
+        if test_package:
+            project.append({"path": root + "/tests/__init__.py", "text": ""})
+        if project_package:
+            project.append({"path": root + "/__init__.py", "text": ""})
+    result = _run_synthetic_python(tmp_path, project, paths, coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Ran 1 test") == 2
+    for root in ("one", "two"):
+        assert root + "/src/story/engine.py executed lines: 1" in result.stdout
+
+
+def test_python_explicit_src_package_is_not_promoted_to_import_root(tmp_path):
+    project = [
+        {"path": "src/__init__.py", "text": ""},
+        {"path": "src/engine.py", "text": "VALUE = 9\n"},
+        {"path": "tests/test_engine.py", "text": '''import unittest
+from src.engine import VALUE
+class Check(unittest.TestCase):
+    def test_package(self):
+        self.assertEqual(VALUE, 9)
+        with self.assertRaises(ModuleNotFoundError):
+            import engine
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_engine.py"])
+    assert result.returncode == 0, result.stderr
+
+
 def test_python_namespace_import_error_is_not_retried(tmp_path):
     path = "src/acme/tests/test_value.py"
     project = [{"path": path, "text": "print('SYNTHETIC_IMPORT_ONCE', flush=True)\nfrom ..missing import VALUE\n"}]

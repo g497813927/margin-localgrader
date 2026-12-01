@@ -187,8 +187,12 @@ public final class BuildReport {
         for (Path path : testReports) counts = counts.plus(tests(path));
         if (counts.tests == 0) throw new InvalidReport("No test cases were found in fresh build reports.");
         if (counts.tests == counts.skipped) throw new InvalidReport("All reported test cases were skipped; none executed.");
-        Coverage[] totals = {new Coverage(0, 0), new Coverage(0, 0)};
-        if (withCoverage) {
+        System.out.printf(Locale.ROOT, "Student tests: %d total, %d passed, %d failed, %d errors, %d skipped.%n",
+            counts.tests, counts.tests - counts.failures - counts.errors - counts.skipped,
+            counts.failures, counts.errors, counts.skipped);
+        boolean coverageAvailable = true;
+        if (withCoverage) try {
+            Coverage[] totals = {new Coverage(0, 0), new Coverage(0, 0)};
             if (coverageReports.isEmpty()) throw new InvalidReport("Requested coverage report is unavailable.");
             if (!coveredModules.containsAll(testModules))
                 throw new InvalidReport("Requested coverage is unavailable for one or more tested modules.");
@@ -198,11 +202,6 @@ public final class BuildReport {
             }
             if (totals[0] == null && totals[1] == null)
                 throw new InvalidReport("Coverage counters are unavailable across all modules.");
-        }
-        System.out.printf(Locale.ROOT, "Student tests: %d total, %d passed, %d failed, %d errors, %d skipped.%n",
-            counts.tests, counts.tests - counts.failures - counts.errors - counts.skipped,
-            counts.failures, counts.errors, counts.skipped);
-        if (withCoverage) {
             for (int i = 0; i < 2; i++) {
                 String label = i == 0 ? "Line" : "Branch";
                 Coverage value = totals[i];
@@ -213,9 +212,16 @@ public final class BuildReport {
                     System.out.printf(Locale.ROOT, "%s coverage: %d/%d (%s).%n", label, value.covered, total, percentage);
                 }
             }
+        } catch (InvalidReport e) {
+            System.out.println("Coverage summary unavailable: " + e.getMessage());
+            coverageAvailable = false;
+        } catch (Exception e) {
+            // Coverage must not discard validated test counts or expose report contents.
+            System.out.println("Coverage summary unavailable: malformed or unreadable local report.");
+            coverageAvailable = false;
         }
         System.out.println("Student-produced evidence only; grading scores are unchanged.");
-        return counts.failures > 0 || counts.errors > 0 ? 1 : 0;
+        return counts.failures > 0 || counts.errors > 0 ? 1 : (coverageAvailable ? 0 : 2);
     }
 
     public static void main(String[] args) {

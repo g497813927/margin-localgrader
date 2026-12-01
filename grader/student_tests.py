@@ -146,6 +146,21 @@ def _python_import_context(path, known, text):
     return str(file.parent), str(base), None
 
 
+def _python_sibling_source(path, known):
+    """Find the nearest conventional src tree using only uploaded filenames."""
+    file = PurePosixPath(path)
+    for parent in file.parents:
+        source = parent / "src"
+        # Tests already inside src use the existing namespace/package context.
+        if source in file.parents:
+            return None
+        prefix = str(source) + "/"
+        if any(name.startswith(prefix) and name.endswith(".py") for name in known):
+            # An explicit package named src must retain its qualified imports.
+            return None if str(source / "__init__.py") in known else str(source)
+    return None
+
+
 def _script(runtime_id, files, paths, coverage):
     quote = shlex.quote
     root = "/work/project/"
@@ -154,12 +169,17 @@ def _script(runtime_id, files, paths, coverage):
         # Distinct source roots may contain identically named packages. Keep
         # their module caches isolated, including imports deferred until a test.
         known = {file["path"]: file["text"] for file in files}
-        groups, contexts = {}, {}
+        groups, contexts, sources = {}, {}, {}
         for path in paths:
             parent, base, module = _python_import_context(path, known, known[path])
-            groups.setdefault(parent, []).append(root + path)
+            source = _python_sibling_source(path, known)
+            # Packaged tests can share a parent while using different sibling
+            # source trees. Their imported modules must remain isolated too.
+            groups.setdefault((parent, source), []).append(root + path)
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
+            if source is not None:
+                sources[root + path] = root + source
         worker = '''import importlib, importlib.util, os, sys, unittest
 if COVERAGE:
     import trace as _coverage_trace
@@ -168,6 +188,9 @@ if COVERAGE:
 sys.path.insert(0, "/work/project")
 
 def load_selected(path, index):
+    source = SOURCE_ROOTS.get(path)
+    if source is not None:
+        sys.path.insert(0, source)
     context = IMPORT_CONTEXTS.get(path)
     if context is not None:
         sys.path.insert(0, context[0])
@@ -215,12 +238,14 @@ else:
 raise SystemExit(0 if result.wasSuccessful() else 1)
 '''
         all_paths = [root + path for path in paths]
-        header = "COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts) + "\n"
+        header = ("COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts)
+                  + "\nSOURCE_ROOTS = " + repr(sources) + "\n")
         if len(groups) == 1:
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:
             child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
-            code = "import json, subprocess, sys\nGROUPS = " + repr(list(groups.items())) + "\n"
+            labelled_groups = [(parent, paths) for (parent, _source), paths in groups.items()]
+            code = "import json, subprocess, sys\nGROUPS = " + repr(labelled_groups) + "\n"
             code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
             code += '''failed = False
 for label, paths in GROUPS:
