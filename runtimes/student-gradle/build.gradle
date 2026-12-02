@@ -18,7 +18,9 @@ tasks.withType(Test).configureEach {
     maxHeapSize = '192m'
 }
 jacocoTestReport {
-    dependsOn test
+    // Margin finalizes test with this report, including after failed assertions.
+    // A dependency on test would skip the report when that task fails.
+    mustRunAfter test
     reports { xml.required = true; html.required = false; csv.required = false }
 }
 tasks.register('warmOfflineDependencies') {

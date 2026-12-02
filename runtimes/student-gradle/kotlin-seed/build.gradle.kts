@@ -18,6 +18,7 @@ tasks.withType<Test>().configureEach {
     maxHeapSize = "192m"
 }
 tasks.jacocoTestReport {
-    dependsOn(tasks.test)
+    // Margin finalizes test with this report, including after failed assertions.
+    mustRunAfter(tasks.test)
     reports { xml.required.set(true); html.required.set(false); csv.required.set(false) }
 }

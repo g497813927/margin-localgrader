@@ -4,6 +4,7 @@ from pathlib import PurePosixPath
 import keyword
 import re
 import shlex
+import sys
 import unicodedata
 
 from . import autograde
@@ -108,7 +109,39 @@ def _java_package(text):
     return ""
 
 
-def _python_import_context(path, known, text):
+def _python_uses_own_namespace(text, module, known, base, directory):
+    top = module.split(".", 1)[0]
+    # A matching directory name alone is not evidence of a namespace import.
+    # Preserve ordinary standalone imports of local modules and stdlib names.
+    if top in sys.stdlib_module_names or any(str(path) in known for path in (
+        base / (top + ".py"), directory / (top + ".py"), directory / top / "__init__.py",
+    )):
+        return False
+    local_prefix = str(directory / top) + "/"
+    if any(path.startswith(local_prefix) and path.endswith(".py") for path in known):
+        return False  # A sibling namespace also belongs to standalone imports.
+    try:
+        for node in ast.walk(ast.parse(text)):
+            names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                     else [node.module or "", *((node.module or "") + "." + alias.name for alias in node.names)]
+                     if isinstance(node, ast.ImportFrom) and not node.level else [])
+            for name in names:
+                # Nested namespace tests can use exports of their regular
+                # ancestor without naming a child module in the import.
+                if name == top and str(base / top / "__init__.py") in known:
+                    return True
+                if not name.startswith(top + "."):
+                    continue
+                target = base.joinpath(*name.split("."))
+                prefix = str(target) + "/"
+                if str(target) + ".py" in known or any(path.startswith(prefix) and path.endswith(".py") for path in known):
+                    return True
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+    return False
+
+
+def _python_import_context(path, known, text, *, promote_absolute=True):
     """Infer conventional roots without executing or retrying submitted imports."""
     file = PurePosixPath(path)
 
@@ -138,12 +171,29 @@ def _python_import_context(path, known, text):
         relative = any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(ast.parse(text)))
     except (SyntaxError, ValueError, RecursionError):
         relative = False  # The real loader will report invalid Python normally.
-    if relative:
-        context = namespace(base)
-        if context is not None:
-            return context
+    context = namespace(base)
+    if context is not None and (relative or promote_absolute and _python_uses_own_namespace(text, context[2], known, base, file.parent)):
+        return context
     # A plain standalone file keeps its directory first for sibling imports.
     return str(file.parent), str(base), None
+
+
+def _python_sibling_source(path, known):
+    """Find the nearest conventional src tree using only uploaded filenames."""
+    file = PurePosixPath(path)
+    for parent in file.parents:
+        source = parent / "src"
+        # An explicit package named src must retain qualified imports, but it
+        # need not hide an outer conventional application source tree.
+        if str(source / "__init__.py") in known:
+            continue
+        # Tests already inside src use the existing namespace/package context.
+        if source in file.parents:
+            return None
+        prefix = str(source) + "/"
+        if any(name.startswith(prefix) and name.endswith(".py") for name in known):
+            return str(source)
+    return None
 
 
 def _script(runtime_id, files, paths, coverage):
@@ -154,25 +204,146 @@ def _script(runtime_id, files, paths, coverage):
         # Distinct source roots may contain identically named packages. Keep
         # their module caches isolated, including imports deferred until a test.
         known = {file["path"]: file["text"] for file in files}
-        groups, contexts = {}, {}
+        groups, contexts, sources, helpers = {}, {}, {}, {}
         for path in paths:
             parent, base, module = _python_import_context(path, known, known[path])
-            groups.setdefault(parent, []).append(root + path)
+            source = _python_sibling_source(path, known)
+            # Keep both source trees and import policies isolated: a standalone
+            # test's local helpers may intentionally override the source tree.
+            local_helpers_first = source is not None and base is not None and module is None
+            helper = None
+            if module is not None:
+                _old_parent, old_base, old_module = _python_import_context(path, known, known[path], promote_absolute=False)
+                # Only newly promoted standalone tests retain bare helpers.
+                # Existing named imports must keep their original source root.
+                if old_base is not None and old_module is None:
+                    helper = str(PurePosixPath(path).parent)
+            anchor = None
+            if source is not None and (module is not None or base is None):
+                # One selected package must not cache a source-side namesake
+                # of another selected package before its own anchor is loaded.
+                anchor = module.split(".", 1)[0] if module is not None else PurePosixPath(path).relative_to(parent).parts[0]
+            groups.setdefault((parent, source, local_helpers_first, anchor, helper), []).append(root + path)
+            if helper is not None:
+                helpers[root + path] = root + helper
             if base is not None:
                 contexts[root + path] = (root.rstrip("/") if base == "." else root + base, module)
-        worker = '''import importlib, importlib.util, os, sys, unittest
+            if source is not None:
+                sources[root + path] = root + source
+        worker = '''import importlib, importlib.machinery, importlib.util, os, sys, unittest
 if COVERAGE:
     import trace as _coverage_trace
     # Keep the helper privately without reserving a student's package name.
     sys.modules.pop("trace", None)
 sys.path.insert(0, "/work/project")
 
+class PriorityRoots:
+    roots = ()
+
+    def __init__(self):
+        self.namespaces = set()
+        self.selected_namespaces = set()
+
+    def find_spec(self, fullname, path=None, target=None):
+        selected = False
+        if path is not None:
+            # Continue the policy only inside namespaces this finder created.
+            # Ordinary packages keep their own paths.
+            parent = fullname.rpartition(".")[0]
+            if parent not in self.namespaces:
+                return None
+            selected = parent in self.selected_namespaces
+            roots = tuple(path)
+            search = roots
+            root_groups = ((root,) for root in roots)
+        else:
+            # Standard path resolution lets real modules/packages override the
+            # stdlib, but does not let an incidental namespace directory do so.
+            if fullname in sys.stdlib_module_names:
+                return None
+            roots = self.roots
+            search = (*roots, *sys.path)
+            # Resolve helper/source roots together so incidental helper
+            # namespaces cannot hide a real source package. Later project-root
+            # packages must still not replace a preferred source namespace.
+            root_groups = (roots,)
+        # Nested namespaces keep selected locations first, including when a
+        # source-side regular package contributes additional children.
+        for group in root_groups:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, group)
+            if spec is not None:
+                if spec.submodule_search_locations is not None:
+                    locations = list(spec.submodule_search_locations)
+                    if spec.loader is None:
+                        self.namespaces.add(fullname)
+                        if selected:
+                            self.selected_namespaces.add(fullname)
+                        # Keep split namespace portions, but never let a later
+                        # regular package replace the preferred namespace. A
+                        # selected test namespace also exposes source children
+                        # without executing the shadowed package initializer.
+                        for other in dict.fromkeys(search):
+                            portion = importlib.machinery.PathFinder.find_spec(fullname, [other])
+                            if (portion is not None and portion.submodule_search_locations is not None
+                                    and (portion.loader is None or selected)):
+                                for location in portion.submodule_search_locations or ():
+                                    if location not in locations:
+                                        locations.append(location)
+                    spec.submodule_search_locations = locations
+                return spec
+        return None
+
+priority_roots = PriorityRoots()
+sys.meta_path.insert(sys.meta_path.index(importlib.machinery.PathFinder), priority_roots)
+
+def import_selected(name, parent, source, helper=None):
+    sys.path.insert(0, parent)
+    if source is not None:
+        sys.path.insert(0, source)
+    if helper is not None:
+        # Initializers can eagerly import the selected test; establish the
+        # same helper policy before running any of that package's code.
+        sys.path.insert(0, helper)
+        if source is not None:
+            priority_roots.roots = (helper, source)
+    if source is not None:
+        # Pin the selected test package to its own root, even if src contains
+        # a package with the same name. Its initializer still imports from src.
+        top = name.split(".", 1)[0]
+        if top not in sys.modules:
+            spec = importlib.machinery.PathFinder.find_spec(top, [parent])
+            if spec is None:
+                raise ModuleNotFoundError(top)
+            if spec.submodule_search_locations is not None:
+                locations = list(spec.submodule_search_locations)
+                if spec.loader is None:
+                    portion = importlib.machinery.PathFinder.find_spec(top, [source])
+                    # The selected namespace owns its identity and helpers.
+                    # Also expose source-only children of a regular package,
+                    # without executing that shadowed package's initializer.
+                    if portion is not None and portion.submodule_search_locations is not None:
+                        locations.extend(location for location in portion.submodule_search_locations or () if location not in locations)
+                    priority_roots.namespaces.add(top)
+                    priority_roots.selected_namespaces.add(top)
+                spec.submodule_search_locations = locations
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[top] = module
+            try:
+                if spec.loader is not None:
+                    spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(top, None)
+                raise
+    return importlib.import_module(name)
+
 def load_selected(path, index):
+    source = SOURCE_ROOTS.get(path)
+    priority_roots.roots = (source,) if source is not None else ()
     context = IMPORT_CONTEXTS.get(path)
     if context is not None:
         sys.path.insert(0, context[0])
         if context[1] is not None:
-            return importlib.import_module(context[1])
+            return import_selected(context[1], context[0], source, HELPER_ROOTS.get(path))
     directory = os.path.dirname(path)
     name = os.path.splitext(os.path.basename(path))[0]
     parts = [] if name == "__init__" else [name]
@@ -183,8 +354,10 @@ def load_selected(path, index):
     if parent != directory:
         # Normal import initializes parent packages and preserves identities if a
         # package initializer already imported this selected test module.
-        sys.path.insert(0, parent)
-        return importlib.import_module(".".join(parts))
+        return import_selected(".".join(parts), parent, source)
+    if source is not None:
+        sys.path.insert(0, source)
+        priority_roots.roots = (directory, source)
     sys.path.insert(0, directory)
     name = "margin_student_test_" + str(index)
     spec = importlib.util.spec_from_file_location(name, path)
@@ -215,12 +388,14 @@ else:
 raise SystemExit(0 if result.wasSuccessful() else 1)
 '''
         all_paths = [root + path for path in paths]
-        header = "COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts) + "\n"
+        header = ("COVERAGE = " + repr(coverage) + "\nIMPORT_CONTEXTS = " + repr(contexts)
+                  + "\nSOURCE_ROOTS = " + repr(sources) + "\nHELPER_ROOTS = " + repr(helpers) + "\n")
         if len(groups) == 1:
             code = "PATHS = " + repr(all_paths) + "\nEXCLUDED_PATHS = PATHS\n" + header + worker
         else:
             child = "import json, sys\nPATHS = json.loads(sys.argv[1])\nEXCLUDED_PATHS = json.loads(sys.argv[2])\n" + header + worker
-            code = "import json, subprocess, sys\nGROUPS = " + repr(list(groups.items())) + "\n"
+            labelled_groups = [(parent, paths) for (parent, _source, _local_helpers, _anchor, _helper), paths in groups.items()]
+            code = "import json, subprocess, sys\nGROUPS = " + repr(labelled_groups) + "\n"
             code += "EXCLUDED_PATHS = " + repr(all_paths) + "\nWORKER = " + repr(child) + "\n"
             code += '''failed = False
 for label, paths in GROUPS:

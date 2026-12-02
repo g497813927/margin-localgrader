@@ -148,11 +148,37 @@ def test_helper_summarizes_only_jacoco_root_counters(report_program, tmp_path, r
     assert "Branch coverage: 1/2 (50.00%)" in result.stdout
 
 
-def test_requested_missing_coverage_is_not_successful(report_program, tmp_path):
-    write_report(tmp_path)
-    result = run_report(report_program, tmp_path, coverage=True)
-    assert result.returncode == 2
-    assert "Requested coverage report is unavailable" in result.stdout
+@pytest.mark.parametrize("runner", ["maven", "gradle"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_missing_coverage_preserves_test_counts_and_failures(report_program, tmp_path, runner, failed):
+    cases = '<testcase name="working"/>' + ('<testcase name="broken"><failure/></testcase>' if failed else '')
+    report = write_report(tmp_path, runner, xml=f'<testsuite>{cases}</testsuite>')
+    before = report.read_bytes()
+    result = run_report(report_program, tmp_path, runner, coverage=True)
+    assert result.returncode == (1 if failed else 2)
+    assert ("2 total, 1 passed, 1 failed" if failed else "1 total, 1 passed, 0 failed") in result.stdout
+    assert "Coverage summary unavailable: Requested coverage report is unavailable" in result.stdout
+    assert "Student-test summary unavailable" not in result.stdout
+    assert "grading scores are unchanged" in result.stdout
+    assert "0.00%" not in result.stdout
+    assert report.read_bytes() == before
+
+
+@pytest.mark.parametrize("xml", [
+    '<report><counter type="LINE" covered="-1" missed="0"/></report>',
+    '<report>PRIVATE_MALFORMED_CONTENT',
+])
+def test_malformed_coverage_preserves_failed_test_summary(report_program, tmp_path, xml):
+    write_report(tmp_path, "gradle", xml='<testsuite><testcase><failure/></testcase></testsuite>')
+    path = tmp_path / "build/reports/jacoco/test/jacocoTestReport.xml"
+    path.parent.mkdir(parents=True)
+    path.write_text(xml, encoding="utf-8")
+    result = run_report(report_program, tmp_path, "gradle", coverage=True)
+    assert result.returncode == 1
+    assert "1 total, 0 passed, 1 failed" in result.stdout
+    assert "Coverage summary unavailable:" in result.stdout
+    assert "PRIVATE_MALFORMED_CONTENT" not in result.stdout + result.stderr
+    assert result.stderr == ""
 
 
 def test_partial_module_coverage_counters_are_not_summed_as_complete(report_program, tmp_path):
