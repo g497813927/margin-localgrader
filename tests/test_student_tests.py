@@ -199,18 +199,20 @@ class Check(unittest.TestCase):
     assert "test_value.py executed lines:" not in result.stdout
 
 
-@pytest.mark.parametrize("location", ["sibling", "root", "qualified_sibling_package", "stdlib"])
+@pytest.mark.parametrize("location", ["sibling", "root", "qualified_sibling_package", "qualified_sibling_namespace", "stdlib"])
 def test_python_matching_directory_import_can_remain_standalone(tmp_path, location):
     directory = "unittest" if location == "stdlib" else "calculator"
     path = directory + "/test_value.py"
     text = "import unittest\n"
     project = []
-    if location == "qualified_sibling_package":
+    if location in {"qualified_sibling_package", "qualified_sibling_namespace"}:
         project.extend([
-            {"path": "calculator/calculator/__init__.py", "text": ""},
             {"path": "calculator/calculator/core.py", "text": "VALUE = 9\n"},
+            {"path": "calculator/calculator/test_value.py", "text": "raise AssertionError('UNSELECTED_TEST')\n"},
             {"path": "calculator/core.py", "text": "raise AssertionError('WRONG_NAMESPACE')\n"},
         ])
+        if location == "qualified_sibling_package":
+            project.append({"path": "calculator/calculator/__init__.py", "text": ""})
         text += "import calculator.core\n"
     elif location != "stdlib":
         source = "calculator/calculator.py" if location == "sibling" else "calculator.py"
@@ -220,7 +222,7 @@ def test_python_matching_directory_import_can_remain_standalone(tmp_path, locati
         project.append({"path": "unittest/mock.py", "text": "raise AssertionError('WRONG_NAMESPACE')\n"})
         text += "from unittest.mock import Mock\n"
     expression = ("Mock is not None" if location == "stdlib" else
-                  "calculator.core.VALUE == 9" if location == "qualified_sibling_package" else "calculator.VALUE == 9")
+                  "calculator.core.VALUE == 9" if location.startswith("qualified_sibling_") else "calculator.VALUE == 9")
     text += "class Check(unittest.TestCase):\n def test_value(self): self.assertTrue(" + expression + ")\n"
     project.append({"path": path, "text": text})
     result = _run_synthetic_python(tmp_path, project, [path])
@@ -516,6 +518,36 @@ class Check(unittest.TestCase):
     assert "Ran 1 test" in result.stderr
     assert "src/acme/core.py executed lines: 1" in result.stdout
     assert "acme/plugin.py executed lines: 1" in result.stdout
+
+
+@pytest.mark.parametrize("coverage", [False, True])
+@pytest.mark.parametrize("helper_package", [False, True])
+def test_python_helper_namespace_does_not_replace_regular_source(tmp_path, coverage, helper_package):
+    expected = 7 if helper_package else 11
+    project = [
+        {"path": "tests/story/fixtures.py", "text": "VALUE = 3\n"},
+        {"path": "tests/story/engine.py", "text": "from . import VALUE\n"},
+        {"path": "src/story/__init__.py", "text": "VALUE = 11\nprint('SOURCE_INITIALIZED')\n"},
+        {"path": "src/story/engine.py", "text": "from . import VALUE\n"},
+        {"path": "tests/test_story.py", "text": f'''import unittest
+from story.engine import VALUE
+class Check(unittest.TestCase):
+    def test_source(self):
+        import story
+        from story.engine import VALUE as deferred
+        self.assertEqual((VALUE, deferred, story.VALUE), ({expected}, {expected}, {expected}))
+'''},
+    ]
+    if helper_package:
+        project.append({"path": "tests/story/__init__.py", "text": "VALUE = 7\nprint('HELPER_INITIALIZED')\n"})
+    result = _run_synthetic_python(tmp_path, project, ["tests/test_story.py"], coverage=coverage)
+    assert result.returncode == 0, result.stderr
+    assert "Ran 1 test" in result.stderr
+    assert result.stdout.count("HELPER_INITIALIZED" if helper_package else "SOURCE_INITIALIZED") == 1
+    assert ("SOURCE_INITIALIZED" if helper_package else "HELPER_INITIALIZED") not in result.stdout
+    if coverage:
+        location = "tests/story" if helper_package else "src/story"
+        assert location + "/engine.py executed lines: 1" in result.stdout
 
 
 @pytest.mark.parametrize("coverage", [False, True])

@@ -117,6 +117,9 @@ def _python_uses_own_namespace(text, module, known, base, directory):
         base / (top + ".py"), directory / (top + ".py"), directory / top / "__init__.py",
     )):
         return False
+    local_prefix = str(directory / top) + "/"
+    if any(path.startswith(local_prefix) and path.endswith(".py") for path in known):
+        return False  # A sibling namespace also belongs to standalone imports.
     try:
         for node in ast.walk(ast.parse(text)):
             names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
@@ -248,6 +251,7 @@ class PriorityRoots:
             selected = parent in self.selected_namespaces
             roots = tuple(path)
             search = roots
+            root_groups = ((root,) for root in roots)
         else:
             # Standard path resolution lets real modules/packages override the
             # stdlib, but does not let an incidental namespace directory do so.
@@ -255,10 +259,14 @@ class PriorityRoots:
                 return None
             roots = self.roots
             search = (*roots, *sys.path)
-        # Resolve each preferred root separately: PathFinder otherwise allows
-        # a later regular package to replace an earlier namespace package.
-        for root in roots:
-            spec = importlib.machinery.PathFinder.find_spec(fullname, [root])
+            # Resolve helper/source roots together so incidental helper
+            # namespaces cannot hide a real source package. Later project-root
+            # packages must still not replace a preferred source namespace.
+            root_groups = (roots,)
+        # Nested namespaces keep selected locations first, including when a
+        # source-side regular package contributes additional children.
+        for group in root_groups:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, group)
             if spec is not None:
                 if spec.submodule_search_locations is not None:
                     locations = list(spec.submodule_search_locations)
