@@ -50,6 +50,13 @@ jobs:
           tests/test_apple_fm.py
           tests/test_explanations.py
           tests/test_workspace.py
+          tests/test_dynamic_model_workspace.py
+          tests/test_runtime_manager.py
+          tests/test_harness.py
+          tests/test_scoring.py
+          tests/test_provider_context_errors.py
+          tests/test_vega.py
+          tests/test_vega_setup.py
           tests/test_autograde.py
           tests/test_autograde_api.py
           tests/test_code_grading.py

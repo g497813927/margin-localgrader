@@ -32,6 +32,8 @@ KILL_SECONDS = 5.0
 HEALTH_TIMEOUT = 0.2
 MAX_METADATA = 65536
 D3_REVISION = "a475367de0d8133a3c1a2a0dc12303d89cfa2ab4"
+VEGA_REVISION = "0086015d15fcb924d8d734deaecefa85dec5457e"
+VEGA_READER_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ SPECS = MappingProxyType({
     "clef": RuntimeSpec("run_clef.py", (1235,)),
     "startlux": RuntimeSpec("run_startlux.py", (1236, 1237)),
     "d3": RuntimeSpec("run_d3.py", (1238,), ("--device", D3_DEVICE)),
+    "vega": RuntimeSpec("run_vega.py", (1239,), ("--device", D3_DEVICE)),
     "ollama": RuntimeSpec("run_ollama.py", (11435,)),
 })
 MESSAGES = {
@@ -146,6 +149,13 @@ def _probe(runtime_id):
                 valid = (health.get("ok") is True and health.get("model") == "d3-mini"
                          and health.get("revision") == D3_REVISION and health.get("text_only") is True
                          and health.get("device") == D3_DEVICE and health.get("max_context") == 8192)
+            elif runtime_id == "vega":
+                health = _metadata(client, 1239, "/health")
+                valid = (health.get("ok") is True and health.get("model") == "laya-vega"
+                         and health.get("revision") == VEGA_REVISION
+                         and health.get("reader_revision") == VEGA_READER_REVISION
+                         and health.get("text_only") is True and health.get("device") == D3_DEVICE
+                         and health.get("max_context") == 32768)
             else:
                 version = _metadata(client, 11435, "/api/version")
                 cloud = _metadata(client, 11435, "/api/status").get("cloud", {})

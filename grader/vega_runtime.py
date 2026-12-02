@@ -1,0 +1,214 @@
+"""Pinned, local-only Laya/Vega engine and complete-input safeguards."""
+from importlib.metadata import version
+import hashlib
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL_NAME = "laya-vega"
+REPOSITORY = "nandakishorm/vega-U"
+REVISION = "0086015d15fcb924d8d734deaecefa85dec5457e"
+READER_REPOSITORY = "Qwen/Qwen3.5-0.8B"
+READER_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+DEFAULT_MODEL_DIR = ROOT / "models/laya-vega"
+DEFAULT_READER_DIR = ROOT / "models/vega-reader-0.8b/Qwen3.5-0.8B"
+DEFAULT_CONTEXT = 32768
+MAX_CONTEXT = 73728
+# Exact public release files: no repository Python code is fetched or trusted.
+MODEL_FILES = {
+    "engine.safetensors": (57433776, "78f96be7c6a06abb873e573fcf9e43ef467010a30c72cd6cac32538cd7078db8"),
+    "port.safetensors": (8397120, "398ae79d5e3956a3ed809d500fbdf57982d303c719e464bb81ba12a5ee7d23bd"),
+    "stats.npz": (58314, "f891292bb7cb2a7616bb925a3c2fe182c72b2899f36c16494445229bed1d3a12"),
+    "vega_config.json": (2552, "000461315c798b6eca62323476360c14cf31b4e1adcba21ab8266fca41d3fcf8"),
+}
+READER_FILES = {
+    "model.safetensors-00001-of-00001.safetensors": (1746942600, "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"),
+    "model.safetensors.index.json": (50900, "d8a08838a613b025eb7952ed9db11696213e57e76a375661ef5c12f9dd5dcf4e"),
+    "config.json": (2907, "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204"),
+    "tokenizer.json": (12807982, "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"),
+    "tokenizer_config.json": (16709, "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"),
+    "merges.txt": (3353259, "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"),
+    "vocab.json": (6722759, "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"),
+}
+
+
+class ContextExceeded(ValueError):
+    pass
+
+
+class QuestionTooLong(ValueError):
+    pass
+
+
+class InvalidOutput(RuntimeError):
+    pass
+
+
+def verify_file(path, expected):
+    size, digest = expected
+    if not path.is_file() or path.stat().st_size != size:
+        raise ValueError("A pinned Vega setup file is missing or incomplete; run scripts/setup_vega.py.")
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            hasher.update(chunk)
+    if hasher.hexdigest() != digest:
+        raise ValueError("Vega setup checksum mismatch; the file will not be used.")
+
+
+def verify_local_files(model_dir=DEFAULT_MODEL_DIR, reader_dir=DEFAULT_READER_DIR):
+    model_dir, reader_dir = Path(model_dir).expanduser().resolve(), Path(reader_dir).expanduser().resolve()
+    if reader_dir.name != "Qwen3.5-0.8B":
+        raise ValueError("The calibrated reader directory must be named Qwen3.5-0.8B.")
+    for directory, manifest in ((model_dir, MODEL_FILES), (reader_dir, READER_FILES)):
+        for name, expected in manifest.items():
+            verify_file(directory / name, expected)
+    # Upstream auto-loads adapters from this directory. They are not part of
+    # this pinned engine and could change both probabilities and calibration.
+    if (model_dir / "adapters").exists():
+        raise ValueError("Use an unmodified Vega release directory without local adapters.")
+    return model_dir, reader_dir
+
+
+def validate_context(max_context):
+    if type(max_context) is not int or not 256 <= max_context <= MAX_CONTEXT:
+        raise ValueError("Vega context must be between 256 and 73728 tokens.")
+
+
+def verify_runtime_versions():
+    from grader.dependency_pins import pinned_version
+    pins = {"laya": "0.5.6", "vegaml": "0.20.5"}
+    for name in ("torch", "transformers"):
+        pins[name] = pinned_version(ROOT / "requirements-candidates.txt", name)
+    for name, expected in pins.items():
+        installed = version(name)
+        # PyTorch publishes CPU/CUDA wheels with PEP 440 local build suffixes;
+        # they still satisfy the same exact public release pin.
+        if name == "torch":
+            installed = installed.split("+", 1)[0]
+        if installed != expected:
+            raise RuntimeError("Install the pinned requirements-vega.txt before starting Vega.")
+
+
+def load_runtime(model_dir, reader_dir, device, max_context):
+    validate_context(max_context)
+    if device not in {"cpu", "mps", "cuda"}:
+        raise ValueError("Choose cpu, mps, or cuda explicitly.")
+    model_dir, reader_dir = verify_local_files(model_dir, reader_dir)
+    verify_runtime_versions()
+    import torch
+    if device == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("MPS is unavailable; choose CPU explicitly.")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable; choose CPU explicitly.")
+    from laya import VegaAgent
+    agent = VegaAgent(vegaml=str(model_dir), backbone=str(reader_dir), device=device,
+                      max_len=max_context, mode="engine", token=False)
+    if agent.vega.engine.cfg["max_len"] != max_context:
+        raise RuntimeError("The local Vega context configuration was not applied.")
+    return agent
+
+
+def complete_input_tokens(agent, state, questions, max_context):
+    """Use the pinned engine's actual prompt builder, before any model forward."""
+    from laya.vega import _to_vega_questions
+    from vegaml._common import TEMPLATES, build_prompt, option_texts
+    validate_context(max_context)
+    engine = agent.vega.engine
+    if engine.cfg["max_len"] != max_context:
+        raise InvalidOutput("Context configuration mismatch.")
+    tok = engine.perc.tok
+    encode = lambda text: tok(text, add_special_tokens=False)["input_ids"]
+    state_ids = encode(state)
+    if len(state_ids) > max_context:
+        raise ContextExceeded()
+    total = 0
+    for definition in _to_vega_questions(questions).values():
+        q = engine._internal(definition)
+        expected_question = encode(TEMPLATES[0]["q"].format(t=q["t"], ins=str(q["ins"])))
+        expected_options = [encode(TEMPLATES[0]["opt"].format(o=o)) for o in option_texts(q)]
+        if len(expected_question) > 256 or any(len(o) > engine.cfg["opt_max_tokens"] for o in expected_options):
+            raise QuestionTooLong()
+        ids, spans = build_prompt(tok, state, q, max_context, template=0,
+                                  opt_max_tokens=engine.cfg["opt_max_tokens"],
+                                  query_first_max_state=engine.cfg.get("query_first_max_state", 0),
+                                  state_ids=state_ids)
+        if ids[slice(*spans["state"])] != state_ids or len(ids) > max_context:
+            raise ContextExceeded()
+        if (ids[slice(*spans["question"])] != expected_question
+                or len(spans["options"]) != len(expected_options)
+                or any(ids[slice(*span)] != option for span, option in zip(spans["options"], expected_options))):
+            raise QuestionTooLong()
+        # The repeated query prefix is a reading hint. The full, unsliced query
+        # is verified above, so its capped duplicate does not drop source text.
+        total += len(ids)
+    return total
+
+
+def _probability(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and 0 <= value <= 1)
+
+
+def safe_result(response, questions, expected_tokens):
+    if not isinstance(response, dict) or not isinstance(response.get("answers"), dict):
+        raise InvalidOutput()
+    answers = response["answers"]
+    if set(answers) != set(questions):
+        raise InvalidOutput()
+    clean = {}
+    for key, definition in questions.items():
+        answer, kind = answers[key], definition["type"]
+        if not isinstance(answer, dict) or answer.get("type") != kind or "error" in answer:
+            raise InvalidOutput()
+        if type(answer.get("abstain")) is not bool:
+            raise InvalidOutput()
+        abstained = answer["abstain"]
+        expected = (set(definition["criteria"]) if kind == "choice"
+                    else {str(i) for i in range(len(definition["criteria"]))})
+        probs = answer.get("probabilities")
+        if (not isinstance(probs, dict) or set(probs) != expected
+                or any(not _probability(p) for p in probs.values())
+                or not 0.98 <= sum(probs.values()) <= 1.02):
+            raise InvalidOutput()
+        clean[key] = {"type": kind, "probabilities": dict(probs), "abstain": abstained}
+        if kind == "choice":
+            choice = answer.get("choice")
+            if choice is None and abstained:
+                pass  # A valid refusal need not select a rating.
+            elif not isinstance(choice, str) or choice not in expected:
+                raise InvalidOutput()
+            else:
+                clean[key]["choice"] = choice
+        else:
+            score = answer.get("score")
+            if score is None and abstained:
+                pass
+            elif (isinstance(score, bool) or not isinstance(score, (int, float))
+                    or not math.isfinite(score) or not 0 <= score <= len(expected) - 1):
+                raise InvalidOutput()
+            else:
+                clean[key]["score"] = score
+            clean[key]["legend"] = {str(i): text for i, text in enumerate(definition["criteria"])}
+        for field in ("confidence", "answer_confidence"):
+            if field in answer:
+                if not _probability(answer[field]):
+                    raise InvalidOutput()
+                clean[key][field] = answer[field]
+        if answer.get("route") in {"auto", "review"}:
+            clean[key]["route"] = answer["route"]
+        if type(answer.get("unbound")) is bool:
+            clean[key]["unbound"] = answer["unbound"]
+    usage = response.get("usage")
+    if (not isinstance(usage, dict) or type(usage.get("input_tokens")) is not int
+            or usage["input_tokens"] != expected_tokens or usage.get("output_tokens") != 0
+            or usage.get("truncated")):
+        raise InvalidOutput()
+    return {"model": MODEL_NAME, "answers": clean,
+            "usage": {"input_tokens": expected_tokens, "output_tokens": 0, "truncated": False}}
+
+
+def infer_complete(agent, state, questions, max_context):
+    expected = complete_input_tokens(agent, state, questions, max_context)
+    response = agent.predict(state=state, questions=questions, mode="engine", views=1)
+    return safe_result(response, questions, expected)

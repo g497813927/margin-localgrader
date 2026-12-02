@@ -39,6 +39,7 @@ def prediction(request, choice="some"):
     ("http://127.0.0.1:1236/v1/systemone", "startlux"),
     ("http://127.0.0.1:1237/v1/systemone", "startlux"),
     ("http://127.0.0.1:1238/v1/systemone", "d3"),
+    ("http://127.0.0.1:1239/v1/systemone", "vega"),
 ])
 @pytest.mark.parametrize("route", ["grade", "probe", "compare"])
 def test_bundled_transition_rejects_new_work_before_inference(monkeypatch, endpoint, runtime_id, route):

@@ -66,7 +66,7 @@ app.include_router(make_router(MODEL_LOCK))
 
 def require_stable_decision_runtimes(settings):
     """Inspect cached ownership state while holding MODEL_LOCK; no health calls."""
-    bundled_ports = {1235: "clef", 1236: "startlux", 1237: "startlux", 1238: "d3"}
+    bundled_ports = {1235: "clef", 1236: "startlux", 1237: "startlux", 1238: "d3", 1239: "vega"}
     for model in settings:
         if model.provider != "systemone":
             continue

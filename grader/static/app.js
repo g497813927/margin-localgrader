@@ -16,7 +16,8 @@
   const selectedEntries = () => state.models.filter((entry) => entry.enabled);
   const currentModels = () => selectedEntries().map((entry) => modelSettings(entry.settings));
   const modelName = (entry) => entry.settings.display_name || entry.settings.model || "Custom local model";
-  const SERVICE_IDS = new Set(["clef", "startlux", "d3", "ollama"]);
+  const SERVICE_IDS = new Set(["clef", "startlux", "d3", "ollama", "vega"]);
+  const PRESET_IDS = new Set(["laya", "clef", "startlux", "d3", "vega"]);
 
   const uid = (prefix) => `${prefix}-${crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
   const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -722,7 +723,7 @@
     if (!exactKeys(value, ["schema_version", "models", "explanation_settings", "vision_settings"]) || value.schema_version !== 1 || !Array.isArray(value.models) || value.models.length > 8) throw new Error("Choose a version 1 model configuration with up to eight entries. Rubrics, submissions, and scores do not belong in this file.");
     const ids = new Set();
     const models = value.models.map((entry) => {
-      if (!exactKeys(entry, ["id", "enabled", "preset_id", "settings"]) || typeof entry.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(entry.id) || ids.has(entry.id) || typeof entry.enabled !== "boolean" || ![null, "laya", "clef", "startlux", "d3"].includes(entry.preset_id)) throw new Error("Each configured model needs a unique ID, enabled state, and supported preset or custom connection.");
+      if (!exactKeys(entry, ["id", "enabled", "preset_id", "settings"]) || typeof entry.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(entry.id) || ids.has(entry.id) || typeof entry.enabled !== "boolean" || !(entry.preset_id === null || PRESET_IDS.has(entry.preset_id))) throw new Error("Each configured model needs a unique ID, enabled state, and supported preset or custom connection.");
       ids.add(entry.id);
       if (!exactKeys(entry.settings, ["provider", "display_name", "endpoint", "model", "confidence_threshold", "scoring_mode", "max_input_chars"])) throw new Error("Model settings may contain only connection and scoring options.");
       const settings = modelSettings(entry.settings); validateSettings(settings);
@@ -771,7 +772,7 @@
   function addModel(preset = null) {
     if (state.models.length >= 8) { status("workspace-status", "Eight models are already configured. Remove an entry before adding another.", true); return; }
     const settings = preset ? modelSettings(preset.settings) : modelSettings({ provider: "systemone", model: "", display_name: "Custom local model" });
-    state.models.push({ id: uid("model"), enabled: true, preset_id: preset && ["laya", "clef", "startlux", "d3"].includes(preset.id) ? preset.id : null, settings });
+    state.models.push({ id: uid("model"), enabled: true, preset_id: preset && PRESET_IDS.has(preset.id) ? preset.id : null, settings });
     modelChanged(); renderSettings();
     $("model-search").focus();
   }
@@ -840,7 +841,7 @@
       field("provider", "Inference provider", "text", [["laya", "Laya · embedded offline model"], ["systemone", "System One · local decision server"]]);
       const endpointWrap = field("endpoint", "Local endpoint", "url", null, "Loopback only. Custom servers must support System One decisions."); endpointWrap.hidden = entry.settings.provider === "laya";
       field("model", "Model identifier or local path", "text", null, "Required. Use cached Laya weights or the exact identifier served locally. No automatic downloads.");
-      field("scoring_mode", "When this model is uncertain", "text", [["suggest", "Show provisional points"], ["strict_review", "Withhold uncertain scores"]]);
+      field("scoring_mode", "When this model is uncertain", "text", [["suggest", "Show provisional points (including abstentions)"], ["strict_review", "Withhold uncertain scores"]]);
       field("confidence_threshold", "Review threshold (%)", "number", null, "A review signal, not an accuracy guarantee.");
       field("max_input_chars", "Maximum input characters", "number", null, "This model rejects longer text; other selected models may still return results. Text is never cut.");
       details.append(fields); card.append(details);
@@ -1251,27 +1252,44 @@
     $("original-total").textContent = complete ? `${fmt(total / state.result.max_points * 100)}% · All ${confirmed} criterion scores confirmed by you.` : `${confirmed} / ${state.result.criteria.length} scores confirmed. Enter your own score for every criterion to complete the grade.`;
   }
 
+  const nativeModelAbstained = (criterion) => criterion?.model_abstained === true;
+  const modelAbstained = (criterion) => criterion?.status === "abstained" && nativeModelAbstained(criterion);
+  const appSuggestedAfterAbstention = (criterion) => nativeModelAbstained(criterion) && criterion?.status === "provisional" && criterion?.suggestion_source === "probability_preference" && criterion?.points != null;
+
   function modelDecision(entry, criterionId) {
     const block = node("div", "model-decision-block");
     block.append(node("p", "model-label", entry.label));
     const criterion = entry.ok ? entry.result.criteria.find((item) => item.id === criterionId) : null;
     if (!criterion) { block.append(node("p", "model-unavailable", entry.error || "No decision available.")); return block; }
-    const withheld = criterion.points == null;
+    const abstained = modelAbstained(criterion);
+    const appSuggestion = appSuggestedAfterAbstention(criterion);
+    const withheld = abstained || criterion.points == null;
     const top = criterion.top_choice || { label: criterion.level_label, points: criterion.points, description: criterion.description, probability: criterion.confidence };
     if (withheld) {
-      block.append(node("h4", "abstention-title", "Review required"));
-      block.append(node("p", "abstention-reason", criterion.review_reason || "The model is uncertain. No score was assigned."));
-      if (top.label) block.append(node("p", "top-preference", `Top preference: ${top.label} · ${percent(top.probability)}`));
-      if (top.points != null) block.append(node("p", "top-preference-note", `This rubric level is worth ${fmt(top.points)} points; this is not an assigned score.`));
+      block.append(node("h4", "abstention-title", abstained ? "Abstained — no score" : "Review required"));
+      if (abstained) block.append(node("p", "abstention-reason", "The local model responded but declined to choose a rubric level. No score was assigned."));
+      block.append(node("p", "abstention-reason", criterion.review_reason || "The model is uncertain. Review the submission against the rubric."));
+      if (!abstained && top.label) block.append(node("p", "top-preference", `Top preference: ${top.label} · ${percent(top.probability)}`));
+      if (!abstained && top.points != null) block.append(node("p", "top-preference-note", `This rubric level is worth ${fmt(top.points)} points; this is not an assigned score.`));
     } else {
       const score = node("div", "criterion-score", fmt(criterion.points)); score.append(node("span", "", `/ ${fmt(criterion.max_points)}`)); block.append(score);
-      if (criterion.needs_review) block.append(node("p", "provisional-label", "Provisional suggestion · review recommended"));
+      if (appSuggestion) block.append(node("p", "provisional-label", "App suggestion · model abstained"));
+      else if (criterion.needs_review) block.append(node("p", "provisional-label", "Provisional suggestion · review recommended"));
       block.append(node("p", "selected-level", criterion.needs_review ? `Top preference: ${criterion.level_label}` : criterion.level_label));
       block.append(node("p", "selected-description", criterion.description || "Uses the criterion guidance above."));
       const decision = node("div", "model-decision"); decision.append(node("span", "", "Level probability"), node("span", "", percent(criterion.confidence))); block.append(decision);
-      if (criterion.needs_review && criterion.review_reason) block.append(node("p", "provisional-reason", criterion.review_reason));
+      if (!appSuggestion && criterion.needs_review && criterion.review_reason) block.append(node("p", "provisional-reason", criterion.review_reason));
     }
-    const distribution = node("details", "probabilities"); distribution.append(node("summary", "", "All level probabilities"));
+    const distribution = node("details", "probabilities"); distribution.append(node("summary", "", abstained ? "Diagnostic level probabilities" : appSuggestion ? "Probabilities and abstention details" : "All level probabilities"));
+    if (appSuggestion) {
+      distribution.append(node("p", "field-help", "The app suggests the highest-probability rubric level. The native model abstained; review this provisional suggestion before confirming a score."));
+      if (criterion.review_reason) distribution.append(node("p", "provisional-reason", criterion.review_reason));
+    }
+    if (abstained) {
+      distribution.append(node("p", "field-help", "These diagnostic preferences are not accepted ratings or a grade. The model abstained."));
+      if (top.label) distribution.append(node("p", "top-preference", `Diagnostic top preference: ${top.label} · ${percent(top.probability)}`));
+      if (top.points != null) distribution.append(node("p", "top-preference-note", `This rubric level is worth ${fmt(top.points)} points; no points were assigned.`));
+    }
     const table = node("table", "probability-table");
     table.append(node("caption", "visually-hidden", `${entry.label}: model probabilities`));
     const tableHead = node("thead"); const headerRow = node("tr"); for (const label of ["Level", "Points", "Probability"]) { const th = node("th", "", label); th.scope = "col"; headerRow.append(th); } tableHead.append(headerRow); table.append(tableHead);
@@ -1286,7 +1304,11 @@
     if (!state.explanationSettings?.enabled || (comparison.results.length < 2 || comparison.results.length > 8) || !comparison.results.every((entry) => entry.ok)) return;
     for (const criterion of state.result.rubric.criteria) {
       const rows = comparison.results.map((entry) => entry.result.criteria.find((row) => row.id === criterion.id));
-      if (!rows.every((row) => row?.level_id && row.points != null)) continue;
+      if (!rows.every((row) => nativeModelAbstained(row) || (row?.level_id && row.points != null))) continue;
+      if (rows.some(nativeModelAbstained)) {
+        state.explanations.push({ criterion_id: criterion.id, mode: "abstention", status: "pending", model: explanationModelLabel(), message: "Waiting for an independent local explanation after a model abstention. Scores stay unchanged." });
+        continue;
+      }
       const unanimous = rows.every((row) => row.level_id === rows[0].level_id);
       if (unanimous && rows[0].points >= maxFor(criterion)) continue;
       state.explanations.push({ criterion_id: criterion.id, mode: unanimous ? "agreement" : "disagreement", status: "pending", model: explanationModelLabel(), message: "Waiting for the local explanation model. Scores stay unchanged." });
@@ -1297,10 +1319,10 @@
     container.replaceChildren();
     container.append(node("h4", "", "Local explanation review"));
     if (record.status === "ok") {
-      if (record.mode === "disagreement") {
+      if (record.mode === "disagreement" || record.mode === "abstention") {
         const bestFit = record.verdict === "best_fit" ? record.best_fit_level : null;
         container.append(node("p", "explanation-verdict", bestFit ? `Advisory best fit: ${bestFit.label} · ${fmt(bestFit.points)} rubric points` : "Uncertain · no best-fit rubric level selected"));
-        container.append(node("p", "field-help", "This is an explanation of the disagreement, not a replacement grade. Your instructor score stays independent."));
+        container.append(node("p", "field-help", record.mode === "abstention" ? "Independent advisory review after an abstention. Original model decisions and app suggestions remain unchanged; your instructor score stays independent." : "This is an explanation of the disagreement, not a replacement grade. Your instructor score stays independent."));
       } else {
         const verdict = { agree: "Agrees with the shared rating", disagree: "Disagrees with the shared rating", uncertain: "Uncertain about the shared rating" }[record.verdict] || "Review returned";
         container.append(node("p", "explanation-verdict", verdict));
@@ -1340,9 +1362,9 @@
     }
     context.inFlight.add(record.criterion_id);
     record.status = "pending";
-    record.message = `${record.mode === "disagreement" ? "The local explanation model is reviewing the disagreement and considering the existing rubric levels." : "The local explanation model is reviewing the shared below-full-credit rating."} This may take a while; you can continue your own review.`;
+    record.message = `${record.mode === "abstention" ? "The local explanation model is independently reviewing which rubric level fits after a model abstained." : record.mode === "disagreement" ? "The local explanation model is reviewing the disagreement and considering the existing rubric levels." : "The local explanation model is reviewing the shared below-full-credit rating."} This may take a while; you can continue your own review.`;
     if (container) renderExplanation(record, container);
-    const decisions = comparison.results.map((entry, index) => { const row = entry.result.criteria.find((item) => item.id === record.criterion_id); const model = payload.models[index]; return { model: entry.result.model, provider: entry.result.provider, endpoint: model.provider === "systemone" ? model.endpoint : null, level_id: row.level_id, points: row.points, ok: true }; });
+    const decisions = comparison.results.map((entry, index) => { const row = entry.result.criteria.find((item) => item.id === record.criterion_id); const model = payload.models[index]; const abstained = nativeModelAbstained(row); return { model: entry.result.model, provider: entry.result.provider, endpoint: model.provider === "systemone" ? model.endpoint : null, level_id: abstained ? null : row.level_id, points: abstained ? null : row.points, ok: true, abstained }; });
     try {
       const response = await api("/api/explain", jsonRequest({ rubric: payload.rubric, text: payload.text, submission_type: payload.submission_type, assignment_details: payload.assignment_details, grading_guidance: payload.grading_guidance, criterion_id: record.criterion_id, decisions, comparison_receipt: receipt, settings }));
       if (!currentExplanation(context)) return;
@@ -1373,14 +1395,16 @@
       const card = node("article", `comparison-total${entry.ok ? "" : " model-failed"}`);
       card.append(node("p", "model-label", entry.label));
       if (entry.ok) {
-        const incomplete = entry.result.total == null;
+        const abstained = entry.result.criteria.filter(modelAbstained).length;
+        const incomplete = abstained > 0 || entry.result.total == null;
         const score = node("div", "comparison-score", incomplete ? "—" : fmt(entry.result.total)); score.append(node("span", "", ` / ${fmt(entry.result.max_points)}`)); card.append(score);
         if (incomplete) {
           const count = entry.result.review_required_criteria ?? entry.result.criteria.filter((criterion) => criterion.points == null).length;
-          card.append(node("p", "model-abstention-summary", `Review required · ${count} of ${entry.result.criteria.length} criteria have no suggested score. No total assigned.`));
+          card.append(node("p", "model-abstention-summary", abstained ? `Abstained on ${abstained} of ${entry.result.criteria.length} criteria. The model responded; no total was assigned.` : `Review required · ${count} of ${entry.result.criteria.length} criteria have no suggested score. No total assigned.`));
         } else {
           const reviewCount = entry.result.criteria.filter((criterion) => criterion.needs_review).length;
-          card.append(node("p", "", `${entry.result.max_points ? fmt(entry.result.total / entry.result.max_points * 100) : "0"}% · ${reviewCount ? "Provisional model suggestion" : "Model suggestion"}`));
+          const appSuggestions = entry.result.criteria.filter(appSuggestedAfterAbstention).length;
+          card.append(node("p", "", `${entry.result.max_points ? fmt(entry.result.total / entry.result.max_points * 100) : "0"}% · ${appSuggestions ? "Provisional app suggestion" : reviewCount ? "Provisional model suggestion" : "Model suggestion"}`));
           if (reviewCount) card.append(node("p", "model-review-summary", `${reviewCount} of ${entry.result.criteria.length} criteria are uncertain and recommended for review.`));
         }
         card.append(node("p", "model-identifier", entry.result.model || entry.result.provider || "Local model"));
@@ -1399,7 +1423,7 @@
     const context = node("details", "grading-guidance-context");
     context.append(node("summary", "", "Instructor grading guidance used"), node("p", "criterion-guidance", (result.grading_guidance ?? state.gradingGuidance) || "No additional instructor grading guidance was provided."));
     content.append(context);
-    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "The selected local explanation provider reviews disagreements or unanimous below-full-credit ratings when at least two selected models all return assigned levels. A disagreement review may identify an advisory best-fit rubric level; no model or instructor scores change."));
+    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "The selected local explanation provider reviews abstentions, disagreements, or unanimous below-full-credit ratings when at least two selected models return usable results. It may identify an advisory best-fit rubric level; no model or instructor scores change."));
     const overview = node("div", "result-overview");
     const score = node("div", "result-score");
     const total = node("strong", "", "—"); total.id = "final-total"; score.append(total, node("span", "", `/ ${fmt(result.max_points)}`));
@@ -1420,8 +1444,10 @@
       const assignedCount = entries.filter((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points != null)).length;
       const modelScope = assignedCount === entries.length ? `All ${assignedCount} models` : `${assignedCount} available models`;
       if (assignedCount >= 2 && comparison?.disagrees) head.append(node("span", "review-badge", `Disagreement among ${assignedCount} available models`));
-      else if (assignedCount >= 2 && comparison?.disagrees === false) head.append(node("span", "agreement-badge", `${modelScope} agree`));
-      else if (entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points == null))) head.append(node("span", "review-badge", "Score withheld"));
+      else if (assignedCount >= 2 && comparison?.disagrees === false) head.append(node("span", "agreement-badge", entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && appSuggestedAfterAbstention(row))) ? "Suggested scores agree" : `${modelScope} agree`));
+      else if (entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points == null && !modelAbstained(row)))) head.append(node("span", "review-badge", "Score withheld"));
+      const abstainedCount = entries.filter((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && modelAbstained(row))).length;
+      if (abstainedCount) head.append(node("span", "review-badge", `${abstainedCount} ${abstainedCount === 1 ? "model abstained" : "models abstained"}`));
       card.append(head);
       const guidance = (result.rubric || state.rubric).criteria.find((item) => item.id === criterion.id)?.description;
       if (guidance) card.append(node("p", "criterion-guidance", guidance));
@@ -1475,9 +1501,9 @@
       const criterion = entry.result.criteria.find((row) => row.id === criterionId);
       if (!criterion) return [entry.label, "unavailable", "", "", "", "", "", "No criterion result returned.", ""];
       const top = criterion.top_choice || { label: criterion.level_label, points: criterion.points, probability: criterion.confidence };
-      return [entry.label, criterion.status || (criterion.points == null ? "review_required" : "suggested"), criterion.points ?? "", criterion.level_label || "", top.label || "", top.points ?? "", top.probability ?? "", criterion.review_reason || "", JSON.stringify(criterion.probabilities || [])];
+      return [entry.label, modelAbstained(criterion) ? "abstained" : appSuggestedAfterAbstention(criterion) ? "provisional_after_abstention" : criterion.status || (criterion.points == null ? "review_required" : "suggested"), criterion.points ?? "", criterion.level_label || "", top.label || "", top.points ?? "", top.probability ?? "", criterion.review_reason || "", JSON.stringify(criterion.probabilities || [])];
     };
-    const totalCells = (entry) => [entry.label, entry.ok ? entry.result.status || (entry.result.total == null ? "review_required" : "suggested") : "unavailable", entry.ok ? entry.result.total ?? "" : "", "", "", "", "", entry.ok ? "" : entry.error || "", ""];
+    const totalCells = (entry) => [entry.label, entry.ok ? entry.result.criteria.some(modelAbstained) ? "abstained" : entry.result.criteria.some(appSuggestedAfterAbstention) ? "provisional_after_abstention" : entry.result.status || (entry.result.total == null ? "review_required" : "suggested") : "unavailable", entry.ok ? entry.result.total ?? "" : "", "", "", "", "", entry.ok ? "" : entry.error || "", ""];
     const explanationHeaders = ["Explanation status", "Explanation mode", "Explanation verdict", "Explanation", "Explanation evidence JSON", "Explanation model", "Advisory best-fit level ID", "Advisory best-fit label", "Advisory best-fit rubric points"];
     const explanationCells = (id) => { const record = result.explanations?.find((item) => item.criterion_id === id); return record ? [record.status, record.mode || "agreement", record.verdict || "", record.explanation || record.message || "", JSON.stringify(record.evidence || []), record.model || "", record.best_fit_level?.level_id || "", record.best_fit_level?.label || "", record.best_fit_level?.points ?? ""] : explanationHeaders.map(() => ""); };
     const rows = [["Submission", "Rubric", "Assignment details", "Instructor grading guidance", "Criterion", ...result.results.flatMap((entry, index) => modelHeaders(`Model ${modelLetter(index)}`)), "Maximum points", "Instructor score", "Review score", "Review status", "Review note", ...explanationHeaders]];
@@ -1746,7 +1772,7 @@
       const defaults = defaultsResponse.value, catalog = catalogResponse.value;
       state.appleFmSupported = defaults.apple_fm_supported === true;
       if (!Array.isArray(defaults.comparison_models) || !defaults.comparison_models.length || defaults.comparison_models.length > 8) throw new Error("Local model defaults are unavailable. Restart the updated application, then open a fresh page.");
-      if (!Array.isArray(catalog.models) || catalog.models.some((item) => !["laya", "clef", "startlux", "d3"].includes(item.id) || !item.settings)) throw new Error("The local model catalog is unavailable.");
+      if (!Array.isArray(catalog.models) || catalog.models.some((item) => !PRESET_IDS.has(item.id) || !item.settings)) throw new Error("The local model catalog is unavailable.");
       state.catalog = catalog.models.map((item) => ({ ...item, settings: modelSettings(item.settings) }));
       const presetIds = ["laya", "clef", "startlux", "d3"];
       const defaultWorkspace = normalizeWorkspace({ schema_version: 1, models: defaults.comparison_models.map((settings, index) => ({ id: `default-${index + 1}`, enabled: true, preset_id: presetIds[index] || null, settings: modelSettings(settings) })), explanation_settings: defaults.explanation_settings || { enabled: true, model: "qwen38-27b:q4_k_m" }, vision_settings: defaults.vision_settings || { model: DEFAULT_VISION_MODEL } });

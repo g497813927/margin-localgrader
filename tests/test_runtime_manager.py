@@ -86,7 +86,7 @@ def harness(monkeypatch):
     manager.shutdown()
 
 
-@pytest.mark.parametrize("runtime_id", ["clef", "startlux", "d3", "ollama"])
+@pytest.mark.parametrize("runtime_id", ["clef", "startlux", "d3", "vega", "ollama"])
 def test_fixed_launcher_lifecycle_is_owned_and_quiet(runtime_id, harness):
     manager, fake = harness
     response = manager.start(runtime_id)
@@ -302,6 +302,9 @@ HEALTH = {
     (1237, "/v1/models"): {"data": [{"id": "startlux-decision-4b-q8"}]},
     (1238, "/health"): {"ok": True, "model": "d3-mini", "revision": runtime.D3_REVISION,
                          "device": runtime.D3_DEVICE, "text_only": True, "max_context": 8192},
+    (1239, "/health"): {"ok": True, "model": "laya-vega", "revision": runtime.VEGA_REVISION,
+                         "reader_revision": runtime.VEGA_READER_REVISION,
+                         "device": runtime.D3_DEVICE, "text_only": True, "max_context": 32768},
     (11435, "/api/version"): {"version": "0.40.3"},
     (11435, "/api/status"): {"cloud": {"disabled": True, "source": "env"}},
 }
