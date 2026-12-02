@@ -34,6 +34,50 @@ def prediction(request, choice="some"):
         for level in criterion.levels}} for criterion in request.rubric.criteria}}
 
 
+@pytest.mark.parametrize("source", ["preset", "imported"])
+@pytest.mark.parametrize("route", ["grade", "compare"])
+def test_vega_preset_long_submission_reaches_the_model_token_guard(monkeypatch, source, route):
+    catalog = client.get("/api/model-catalog").json()["models"]
+    vega = next(item for item in catalog if item["id"] == "vega")
+    settings = vega["settings"]
+    assert settings["max_input_chars"] == 200000
+    assert all(item["settings"]["max_input_chars"] == 24000
+               for item in catalog if item["id"] != "vega")
+    if source == "imported":
+        response = client.post("/api/workspace/validate", json={
+            "schema_version": 1,
+            "models": [{"id": "new-vega", "enabled": True, "preset_id": "vega",
+                        "settings": settings}],
+        })
+        assert response.status_code == 200
+        entry = response.json()["workspace"]["models"][0]
+        assert entry["preset_id"] == "vega"
+        settings = entry["settings"]
+        assert settings == vega["settings"]
+    data = payload(1)
+    data["models"] = [settings]
+    data["text"] = "Synthetic example. " * 1600
+    assert 24000 < len(data["text"]) < settings["max_input_chars"]
+    seen = []
+    def predict(request):
+        seen.append(request.text)
+        assert request.settings.model == "laya-vega"
+        assert request.settings.max_input_chars == 200000
+        return prediction(request)
+    monkeypatch.setattr(app_module.runtime_manager, "is_transitioning", lambda *_: False)
+    monkeypatch.setattr(app_module, "predict_rubric", predict)
+    if route == "grade":
+        data["settings"] = data.pop("models")[0]
+    response = client.post(f"/api/{route}", json=data)
+    assert response.status_code == 200
+    result = response.json()
+    if route == "compare":
+        assert result["results"][0]["ok"] is True
+        result = result["results"][0]["result"]
+    assert result["total"] == 2
+    assert seen == [data["text"]]
+
+
 @pytest.mark.parametrize("endpoint,runtime_id", [
     ("http://localhost:1235/v1/systemone", "clef"),
     ("http://127.0.0.1:1236/v1/systemone", "startlux"),

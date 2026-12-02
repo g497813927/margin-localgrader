@@ -53,7 +53,8 @@ def model_catalog():
         ("d3", "Decision 3.0 Mini", "Local PyTorch decision model on port 1238.",
          Settings(provider="systemone", model="d3-mini", endpoint="http://127.0.0.1:1238/v1/systemone"), "d3"),
         ("vega", "Laya / Vega", "Long-context Laya with a calibrated local 0.8B reader on port 1239.",
-         Settings(provider="systemone", display_name="Laya / Vega", model="laya-vega", endpoint="http://127.0.0.1:1239/v1/systemone"), "vega"),
+         Settings(provider="systemone", display_name="Laya / Vega", model="laya-vega",
+                  endpoint="http://127.0.0.1:1239/v1/systemone", max_input_chars=200000), "vega"),
     ]
     return {"models": [{"id": key, "name": name, "description": description,
                          "settings": settings.model_dump(), "service_id": service,

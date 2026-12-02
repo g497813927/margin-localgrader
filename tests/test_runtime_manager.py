@@ -59,7 +59,7 @@ def harness(monkeypatch):
             self.processes, self.calls, self.signals = [], [], []
 
         def popen(self, command, **options):
-            key = next(key for key, spec in runtime.SPECS.items() if command[1].endswith('/' + spec.script))
+            key = next(key for key, spec in runtime.SPECS.items() if Path(command[1]).name == spec.script)
             self.calls.append((key, command, options))
             process = FakeProcess(100000 + len(self.processes))
             self.processes.append(process)
@@ -74,6 +74,8 @@ def harness(monkeypatch):
 
     fake = Harness()
     monkeypatch.setattr(runtime, "IS_WINDOWS", False)
+    # The POSIX path is fully mocked even on Windows, which lacks SIGKILL.
+    monkeypatch.setattr(runtime.signal, "SIGKILL", getattr(runtime.signal, "SIGKILL", 9), raising=False)
     # A clean source checkout need not contain a project .venv. Process creation
     # remains fully mocked; use the test interpreter only for the file preflight.
     monkeypatch.setattr(runtime, "PYTHON", Path(sys.executable))
@@ -109,6 +111,7 @@ def test_fixed_launcher_lifecycle_is_owned_and_quiet(runtime_id, harness):
 
 
 def test_environment_uses_allowlist_preserves_home_and_drops_secrets_tracing_and_proxies(monkeypatch):
+    monkeypatch.setattr(runtime, "IS_WINDOWS", False)
     inherited = {"HOME": "/Users/test", "PATH": "/PRIVATE/bin", "LANG": "en_US.UTF-8",
                  "HTTPS_PROXY": "PRIVATE_PROXY", "http_proxy": "PRIVATE_PROXY", "HF_TOKEN": "PRIVATE_TOKEN",
                  "PYTHONPATH": "PRIVATE_IMPORT", "PYTHONHOME": "PRIVATE_IMPORT",
@@ -389,7 +392,7 @@ def test_windows_environment_uses_scripts_and_system_paths_without_inherited_pro
     environment = runtime.clean_environment()
     assert environment["SystemRoot"] == "C:/Windows" and environment["TEMP"] == "C:/Temp"
     assert str(runtime.ROOT / ".venv/Scripts") in environment["PATH"]
-    assert "C:/Windows/System32" in environment["PATH"] and ";" in environment["PATH"]
+    assert str(Path("C:/Windows") / "System32") in environment["PATH"] and ";" in environment["PATH"]
     assert "PRIVATE" not in json.dumps(environment)
 
 
@@ -399,7 +402,7 @@ def test_windows_stop_targets_only_live_owned_process_tree(monkeypatch):
     calls = []
     def run(command, **kwargs):
         calls.append(command)
-        assert command == ["C:/Windows/System32/taskkill.exe", "/PID", "12345", "/T", "/F"]
+        assert command == [str(Path("C:/Windows") / "System32" / "taskkill.exe"), "/PID", "12345", "/T", "/F"]
         assert kwargs["shell"] is False and kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
         return type("Result", (), {"returncode": 0})()
     monkeypatch.setattr(runtime.subprocess, "run", run)
