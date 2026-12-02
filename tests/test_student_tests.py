@@ -244,6 +244,35 @@ def test_python_existing_src_package_does_not_gain_bare_helper_precedence(tmp_pa
     assert "src/utils.py executed lines: 1" in result.stdout
 
 
+@pytest.mark.parametrize("from_import", [False, True])
+@pytest.mark.parametrize("eager", [False, True])
+def test_python_nested_tests_keep_bare_regular_ancestor_imports(tmp_path, from_import, eager):
+    initializer = "VALUE = 9\nprint('ANCESTOR_INITIALIZED')\n"
+    if eager:
+        initializer += "from .nested import test_value\n"
+    imports = "from checks import VALUE" if from_import else "import checks\nVALUE = checks.VALUE"
+    project = [
+        {"path": "checks/__init__.py", "text": initializer},
+        {"path": "checks/nested/helper.py", "text": "VALUE = 4\n"},
+        {"path": "src/checks/__init__.py", "text": "raise AssertionError('WRONG_ANCESTOR')\n"},
+        {"path": "src/helper.py", "text": "raise AssertionError('WRONG_BARE_HELPER')\n"},
+        {"path": "checks/nested/test_value.py", "text": "import unittest\n" + imports + '''
+from helper import VALUE as HELPER
+print('SELECTED_TEST_INITIALIZED')
+class Check(unittest.TestCase):
+    def test_values(self):
+        import checks
+        self.assertEqual((VALUE, checks.VALUE, HELPER), (9, 9, 4))
+        self.assertIs(checks.nested.test_value.Check, Check)
+'''},
+    ]
+    result = _run_synthetic_python(tmp_path, project, ["checks/nested/test_value.py"], coverage=True)
+    assert result.returncode == 0, result.stderr
+    assert "checks.nested.test_value.Check" in result.stderr
+    assert result.stdout.count("ANCESTOR_INITIALIZED") == 1
+    assert result.stdout.count("SELECTED_TEST_INITIALIZED") == 1
+
+
 def test_python_promoted_namespace_helpers_apply_during_eager_initialization(tmp_path):
     project = [
         {"path": "checks/__init__.py", "text": "print('SELECTED_INIT')\nfrom .nested import test_value\n"},

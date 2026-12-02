@@ -126,6 +126,10 @@ def _python_uses_own_namespace(text, module, known, base, directory):
                      else [node.module or "", *((node.module or "") + "." + alias.name for alias in node.names)]
                      if isinstance(node, ast.ImportFrom) and not node.level else [])
             for name in names:
+                # Nested namespace tests can use exports of their regular
+                # ancestor without naming a child module in the import.
+                if name == top and str(base / top / "__init__.py") in known:
+                    return True
                 if not name.startswith(top + "."):
                     continue
                 target = base.joinpath(*name.split("."))
