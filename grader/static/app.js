@@ -1435,7 +1435,7 @@
     const comparable = (state.comparison.comparison || []).filter((item) => typeof item.disagrees === "boolean");
     const differences = comparable.filter((item) => item.disagrees).length;
     const comparesAppSuggestions = comparable.some((item) => entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === item.id && appSuggestedAfterAbstention(row))));
-    const comparisonText = comparable.length ? `${differences} of ${comparable.length} criteria with at least two ${comparesAppSuggestions ? "suggested scores" : "available ratings"} differ. ${comparesAppSuggestions ? "Provisional app suggestions after abstention are included. " : ""}Withheld scores and failed models are excluded; agreement does not establish fairness or accuracy.` : "No criterion has a suggested score from at least two models. Review the top preferences and probabilities below; uncertainty is not a zero grade.";
+    const comparisonText = comparable.length ? `${comparesAppSuggestions ? "Suggested rubric levels" : "Rubric levels"} differ on ${differences} of ${comparable.length} comparable ${comparable.length === 1 ? "criterion" : "criteria"}. ${comparesAppSuggestions ? "Provisional app suggestions after abstention are included. " : ""}Withheld scores and failed models are excluded; agreement does not establish fairness or accuracy.` : "No criterion has a suggested score from at least two models. Review the top preferences and probabilities below; uncertainty is not a zero grade.";
     const availableModels = entries.filter((entry) => entry.ok).length;
     content.append(node("p", "comparison-note", `${availableModels < entries.length ? `${availableModels} of ${entries.length} models returned predictions. This comparison is incomplete. ` : ""}${comparisonText}`));
     const list = node("div", "result-list comparison-list");
@@ -1446,8 +1446,8 @@
       const assignedCount = entries.filter((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points != null)).length;
       const modelScope = assignedCount === entries.length ? `All ${assignedCount} models` : `${assignedCount} available models`;
       const comparesAppSuggestion = entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && appSuggestedAfterAbstention(row)));
-      if (assignedCount >= 2 && comparison?.disagrees) head.append(node("span", "review-badge", comparesAppSuggestion ? `Suggested scores differ among ${assignedCount} available models` : `Disagreement among ${assignedCount} available models`));
-      else if (assignedCount >= 2 && comparison?.disagrees === false) head.append(node("span", "agreement-badge", comparesAppSuggestion ? "Suggested scores agree" : `${modelScope} agree`));
+      if (assignedCount >= 2 && comparison?.disagrees) head.append(node("span", "review-badge", comparesAppSuggestion ? `Suggested rubric levels differ among ${assignedCount} available models` : `Disagreement among ${assignedCount} available models`));
+      else if (assignedCount >= 2 && comparison?.disagrees === false) head.append(node("span", "agreement-badge", comparesAppSuggestion ? "Suggested rubric levels agree" : `${modelScope} agree`));
       else if (entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points == null && !modelAbstained(row)))) head.append(node("span", "review-badge", "Score withheld"));
       const abstainedCount = entries.filter((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && nativeModelAbstained(row))).length;
       if (abstainedCount) head.append(node("span", "review-badge", `${abstainedCount} ${abstainedCount === 1 ? "model abstained" : "models abstained"}`));

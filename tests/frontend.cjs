@@ -856,9 +856,9 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(content.querySelectorAll('.comparison-score')[0].textContent,`${appPoints} / 2`);assert.match(content.textContent,/Provisional app suggestion/);
     assert.match(content.querySelectorAll('.comparison-total')[0].textContent,/native model abstained on 1 of 1 criteria/);
     assert.match(content.querySelector('.result-card-head').textContent,/1 model abstained/,'Suggestion mode retains the criterion native-abstention count');
-    assert.match(content.textContent,/criteria with at least two suggested scores differ/);
-    if(appPoints===otherPoints){assert.match(content.textContent,/Suggested scores agree/);assert.doesNotMatch(content.textContent,/All 4 models agree/);}
-    else {assert.match(content.textContent,/Suggested scores differ among 4 available models/);assert.doesNotMatch(content.textContent,/Disagreement among 4 available models/);}
+    assert.match(content.textContent,/Suggested rubric levels differ on [01] of 1 comparable criterion\./);
+    if(appPoints===otherPoints){assert.match(content.textContent,/Suggested rubric levels agree/);assert.doesNotMatch(content.textContent,/All 4 models agree/);}
+    else {assert.match(content.textContent,/Suggested rubric levels differ among 4 available models/);assert.doesNotMatch(content.textContent,/Disagreement among 4 available models/);}
     const instructor=content.querySelectorAll('input')[0];instructor.value='0.5';instructor.listeners.get('input')();
     respond(pending(),{status:'ok',mode:'abstention',verdict:'best_fit',criterion_id:'c',model:'qwen38-27b:q4_k_m',best_fit_level:{level_id:'competent',label:'Competent',points:1},explanation:'An independent advisory interpretation.',evidence:[],advisory_only:true});await tick();
     assert.equal(get('final-total').textContent,'0.5');
@@ -885,16 +885,35 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     if(appSuggestion) {
       assert.match(totals[0].textContent,/native model abstained on 1 of 2 criteria/);
       assert.match(totals[0].textContent,/total includes provisional app suggestions/);
-      assert.match(cards[0].textContent,/Suggested scores differ among 2 available models/);
-      assert.match(content.textContent,/1 of 2 criteria with at least two suggested scores differ/);
+      assert.match(cards[0].textContent,/Suggested rubric levels differ among 2 available models/);
+      assert.match(content.textContent,/Suggested rubric levels differ on 1 of 2 comparable criteria\./);
       assert.match(content.textContent,/Provisional app suggestions after abstention are included/);
     } else {
       assert.doesNotMatch(totals[0].textContent,/abstained|Provisional app/);
       assert.match(cards[0].textContent,/Disagreement among 2 available models/);
-      assert.match(content.textContent,/1 of 2 criteria with at least two available ratings differ/);
+      assert.match(content.textContent,/Rubric levels differ on 1 of 2 comparable criteria\./);
       assert.doesNotMatch(content.textContent,/Provisional app suggestions after abstention are included/);
     }
     assert.equal(JSON.stringify(entries),before,'Comparison language never changes original scores');
+  }
+
+  // Different rubric levels can carry equal points. Comparison language must
+  // describe the level disagreement, including app suggestions after abstention.
+  for(const appSuggestion of [true,false]) {
+    const {test,get,result}=setup();
+    test.state.rubric.criteria[0].levels.push({id:'alternative',label:'Alternative achievement',points:9,description:'A different achievement at the same point value.'});
+    const first={...result.criteria[0],status:appSuggestion?'provisional':'suggested',model_abstained:appSuggestion,suggestion_source:appSuggestion?'probability_preference':undefined,points:9,level_id:'yes',level_label:'Demonstrated',needs_review:appSuggestion};
+    const other={...first,status:'suggested',model_abstained:false,suggestion_source:undefined,level_id:'alternative',level_label:'Alternative achievement',needs_review:false};
+    const entries=[first,other].map((row,index)=>({label:'Model '+index,ok:true,result:{...result,status:row.status,criteria:[row]}}));
+    const before=JSON.stringify(entries);test.state.result=entries[0].result;
+    test.state.comparison={results:entries,comparison:[{id:'c',disagrees:true}]};test.renderResults();
+    const content=get('results-content'),head=content.querySelector('.result-card-head');
+    assert.deepEqual(content.querySelectorAll('.comparison-score').map(score=>score.textContent),['9 / 9','9 / 9']);
+    assert.match(content.textContent,/rubric levels differ on 1 of 1 comparable criterion\./i);
+    assert.doesNotMatch(head.textContent,/scores differ|scores agree|levels agree/);
+    if(appSuggestion){assert.match(head.textContent,/Suggested rubric levels differ among 2 available models/);assert.match(head.textContent,/1 model abstained/);}
+    else assert.match(head.textContent,/Disagreement among 2 available models/);
+    assert.equal(JSON.stringify(entries),before,'Equal-point level disagreements leave scores unchanged');
   }
 
   // Visual recognition is review-only until an explicit, checked append action.
