@@ -91,13 +91,15 @@ async def local_boundary(request: Request, call_next):
         return JSONResponse({"detail": "Cross-origin requests are disabled."}, status_code=403)
     if request.headers.get("sec-fetch-site") == "cross-site":
         return JSONResponse({"detail": "Cross-site requests are disabled."}, status_code=403)
-    # A page already open during an update may still use the old JavaScript,
-    # which coerces null/withheld scores to zero. Never send it the new contract.
+    # A page already open during an update may still use old JavaScript that
+    # cannot distinguish abstentions, app suggestions, and accepted ratings.
+    # Headerless non-browser clients retain their existing local API contract.
     if (request.method == "POST" and request.url.path in {"/api/compare", "/api/grade"}
-            and (origin or request.headers.get("sec-fetch-site"))
-            and request.headers.get("x-margin-scoring-version") != "3"):
+            and (origin or request.headers.get("sec-fetch-site")
+                 or "x-margin-scoring-version" in request.headers)
+            and request.headers.get("x-margin-scoring-version") != "4"):
         return JSONResponse({"detail": (
-            "This page uses an older scoring display that can show unassigned scores as zero. "
+            "This page uses an older scoring display that cannot safely show native abstentions or provisional app suggestions. "
             "Keep any work you need, then open Margin in a new tab to use the updated display. "
             "Refreshing clears unsaved work. No new grade was assigned."
         )}, status_code=409)

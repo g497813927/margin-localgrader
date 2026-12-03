@@ -575,7 +575,7 @@
     } finally { clearTimeout(timer); activeRequests.delete(controller); callerSignal?.removeEventListener("abort", abortFromCaller); }
   }
 
-  function jsonRequest(data) { return { method: "POST", headers: { "Content-Type": "application/json", "X-Margin-Scoring-Version": "3" }, body: JSON.stringify(data) }; }
+  function jsonRequest(data) { return { method: "POST", headers: { "Content-Type": "application/json", "X-Margin-Scoring-Version": "4" }, body: JSON.stringify(data) }; }
 
   function normalizeRubric(value) {
     if (!value || typeof value !== "object" || !Array.isArray(value.criteria)) throw new Error("This JSON file is not a rubric. It must contain a title, instructions, and a criteria array.");

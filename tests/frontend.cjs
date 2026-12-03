@@ -366,7 +366,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     test.bindEvents();get('submission-text').value='Synthetic student text';get('submission-name').value='Synthetic student';
     const grading=test.grade();
     assert.equal(pending().url,'/api/compare');assert.equal(test.activeRequests.size,1);
-    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'3');
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
     assert.ok(JSON.parse(pending().options.body).models.every(model => model.scoring_mode === 'suggest'),'Provisional suggestions are the default for both models');
     const previous=test.state.revision;
     windowEvents.get('pagehide')();
@@ -407,7 +407,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const b = {...a,total:0,percentage:0,scored_criteria:1,review_required_criteria:0,status:'suggested',criteria:[confidentZero]};
     get('submission-text').value='Synthetic assessment fixture';
     const grading=test.grade();
-    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'3');
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
     assert.ok(JSON.parse(pending().options.body).models.every(model => model.scoring_mode === scoringMode));
     pending().resolve({ok:true,json:async()=>({results:[{label:'A',ok:true,result:a},{label:'B',ok:true,result:b}],comparison:[{id:'c',name:scenario.name,model_a_points:withheld ? null : topLevel[2],model_b_points:0,disagrees:withheld ? null : topLevel[2] !== 0}]})});
     await grading;
@@ -524,6 +524,21 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const endpoint=JSON.parse(JSON.stringify(replacement));endpoint.models[0].settings.endpoint='https://remote.example/v1/systemone';assert.throws(()=>test.normalizeWorkspace(endpoint),/loopback/);
     assert.doesNotMatch(original,/localStorage|sessionStorage|indexedDB/);
   }
+  // Existing settings files have no display-contract field. Loading them in
+  // the updated page preserves the settings while every new grade sends v4.
+  {
+    const {test,get,pending}=setup();test.bindEvents();
+    const saved={schema_version:1,models:[{id:'saved-vega',enabled:true,preset_id:'vega',settings:{provider:'systemone',display_name:'Saved local reviewer',endpoint:'http://127.0.0.1:1239/v1/systemone',model:'laya-vega',confidence_threshold:0.72,scoring_mode:'strict_review',max_input_chars:50000}}],explanation_settings:{enabled:false,model:'qwen38-27b:q4_k_m'}};
+    const loading=test.workspaceAction('load');respond(pending(),{workspace:saved,saved:true});await loading;
+    assert.deepEqual(JSON.parse(JSON.stringify(test.currentModels())),[saved.models[0].settings]);
+    get('submission-text').value='Synthetic evidence for a saved workspace.';
+    const grading=test.grade();
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
+    assert.deepEqual(JSON.parse(pending().options.body).models,[saved.models[0].settings]);
+    respond(pending(),{results:[{label:'Saved reviewer',ok:false,error:'Synthetic unavailable'}],comparison:[]});await grading;
+    assert.equal(Object.hasOwn(test.workspaceSnapshot().models[0].settings,'scoring_version'),false,'Display contract is not a persisted model preference');
+  }
+
   // Local catalog search and bundled-runtime controls never invoke arbitrary endpoints or commands.
   {
     const {test,get,pending,requests,windowEvents}=setup();

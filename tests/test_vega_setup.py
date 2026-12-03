@@ -53,6 +53,9 @@ def test_corrupt_completed_partial_never_becomes_active(tmp_path):
     with pytest.raises(ValueError, match="checksum"):
         setup_vega.install_files(tmp_path, "repo", "revision", manifest())
     assert not (tmp_path / "weights.bin").exists()
+    assert not (tmp_path / "weights.bin.part").exists()
+    retained = list(tmp_path.glob(".vega-corrupt-*/weights.bin.part"))
+    assert len(retained) == 1 and retained[0].read_bytes() == b"corrupted weights"
 
 
 def test_reader_name_must_match_calibrated_port(tmp_path):
@@ -140,3 +143,94 @@ def test_complete_partials_do_not_prompt_for_download_permission(tmp_path, monke
     monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: pytest.fail("No space reserve needed"))
     setup_vega.main(["--model-dir", str(model), "--reader-dir", str(reader)])
     assert all((directory / "weights.bin").is_file() for directory in (model, reader))
+
+
+@pytest.mark.parametrize("content", [b"short", b"larger than the pinned file size"])
+def test_incomplete_or_oversized_partials_are_never_quarantined(tmp_path, content):
+    partial = tmp_path / "weights.bin.part"
+    partial.write_bytes(content)
+    with pytest.raises(ValueError):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert partial.read_bytes() == content
+    assert not list(tmp_path.glob(".vega-corrupt-*"))
+
+
+def test_corrupt_final_file_is_never_quarantined_or_overwritten(tmp_path):
+    final = tmp_path / "weights.bin"
+    final.write_bytes(b"corrupted weights")
+    with pytest.raises(vega_runtime.ChecksumMismatch):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert final.read_bytes() == b"corrupted weights"
+    assert not list(tmp_path.glob(".vega-corrupt-*"))
+
+
+def test_repeated_corrupt_partials_use_distinct_quarantines(tmp_path):
+    partial = tmp_path / "weights.bin.part"
+    for content in (b"corrupted weights", b"different weights"):
+        partial.write_bytes(content)
+        with pytest.raises(ValueError, match="retained"):
+            setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    retained = list(tmp_path.glob(".vega-corrupt-*/weights.bin.part"))
+    assert len(retained) == 2
+    assert {path.read_bytes() for path in retained} == {b"corrupted weights", b"different weights"}
+    assert not partial.exists()
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "rename"])
+def test_quarantine_failure_retains_original_and_sanitizes_error(tmp_path, monkeypatch, failure):
+    partial = tmp_path / "engine.safetensors.part"
+    partial.write_bytes(b"corrupted weights")
+    def fail(*_a, **_k):
+        raise OSError("PRIVATE_DIRECTORY_OR_OPERATING_SYSTEM_ERROR")
+    if failure == "mkdir":
+        monkeypatch.setattr(setup_vega.tempfile, "mkdtemp", fail)
+    else:
+        monkeypatch.setattr(type(partial), "rename", fail)
+    with pytest.raises(ValueError) as error:
+        setup_vega.install_files(tmp_path, "repo", "revision", {"engine.safetensors": next(iter(manifest().values()))})
+    message = str(error.value)
+    assert "engine.safetensors.part" in message and "move it aside manually" in message
+    assert "PRIVATE" not in message and str(tmp_path) not in message
+    assert partial.read_bytes() == b"corrupted weights"
+    assert not list(tmp_path.glob(".vega-corrupt-*"))
+
+
+def test_retry_after_quarantine_requires_consent_then_downloads_fresh(tmp_path, monkeypatch):
+    model, reader = tmp_path / "vega", tmp_path / "Qwen3.5-0.8B"
+    model.mkdir()
+    reader.mkdir()
+    (model / "weights.bin.part").write_bytes(b"corrupted weights")
+    (reader / "weights.bin").write_bytes(b"synthetic weights")
+    monkeypatch.setattr(setup_vega, "MODEL_FILES", manifest())
+    monkeypatch.setattr(setup_vega, "READER_FILES", manifest())
+    monkeypatch.setattr(setup_vega, "verify_local_files", Mock())
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("Complete partial verification needs no download consent"))
+    download = Mock()
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    args = ["--model-dir", str(model), "--reader-dir", str(reader)]
+    with pytest.raises(SystemExit) as stopped:
+        setup_vega.main(args)
+    assert stopped.value.code == 1
+    download.assert_not_called()
+    assert not (model / "weights.bin.part").exists()
+    retained = next(model.glob(".vega-corrupt-*/weights.bin.part"))
+    consent = Mock(return_value="no")
+    monkeypatch.setattr("builtins.input", consent)
+    with pytest.raises(SystemExit) as stopped:
+        setup_vega.main(args)
+    assert stopped.value.code == 0
+    consent.assert_called_once()
+    download.assert_not_called()
+    assert retained.read_bytes() == b"corrupted weights"
+    monkeypatch.setattr("builtins.input", lambda *_: "yes")
+    monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/usr/bin/curl")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    def fresh_download(command, **_):
+        partial = model / "weights.bin.part"
+        assert not partial.exists()
+        partial.write_bytes(b"synthetic weights")
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(setup_vega.subprocess, "run", fresh_download)
+    setup_vega.main(args)
+    assert (model / "weights.bin").read_bytes() == b"synthetic weights"
+    assert retained.read_bytes() == b"corrupted weights"

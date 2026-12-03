@@ -5,12 +5,34 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from grader.vega_runtime import (DEFAULT_MODEL_DIR, DEFAULT_READER_DIR, MODEL_FILES,
+from grader.vega_runtime import (ChecksumMismatch, DEFAULT_MODEL_DIR, DEFAULT_READER_DIR, MODEL_FILES,
                                  READER_FILES, READER_REPOSITORY, READER_REVISION,
                                  REPOSITORY, REVISION, setup_file_label, verify_file, verify_local_files)
+
+
+
+def quarantine_partial(partial):
+    """Retain a confirmed corrupt partial in a new private directory beside it."""
+    quarantine = None
+    try:
+        # mkdtemp exclusively creates a fresh directory; the destination cannot
+        # overwrite a previous quarantined file, even after repeated failures.
+        quarantine = Path(tempfile.mkdtemp(prefix=".vega-corrupt-", dir=partial.parent))
+        partial.rename(quarantine / partial.name)
+    except OSError:
+        if quarantine is not None:
+            try:
+                quarantine.rmdir()
+            except OSError:
+                pass
+        raise ValueError(f"{setup_file_label(partial)} checksum mismatch. The corrupt partial could not be "
+                         "quarantined; move it aside manually, then rerun python scripts/setup_vega.py. "
+                         "No replacement was downloaded.") from None
+    return quarantine.name
 
 
 def install_files(directory, repository, revision, manifest, offline=False):
@@ -44,7 +66,13 @@ def install_files(directory, repository, revision, manifest, offline=False):
             ], check=False)
             if completed.returncode:
                 raise ValueError("Download did not finish; run setup again to resume the retained .part file.")
-        verify_file(partial, expected)
+        try:
+            verify_file(partial, expected)
+        except ChecksumMismatch:
+            folder = quarantine_partial(partial)
+            raise ValueError(f"{setup_file_label(partial)} checksum mismatch. The corrupt partial was retained "
+                             f"in {folder} beside the model files. Rerun python scripts/setup_vega.py "
+                             "and approve a fresh download; no replacement was downloaded automatically.") from None
         partial.replace(path)
 
 

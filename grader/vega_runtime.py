@@ -44,6 +44,11 @@ class InvalidOutput(RuntimeError):
     pass
 
 
+class ChecksumMismatch(ValueError):
+    """A complete pinned file was read and failed its expected digest."""
+
+
+
 def setup_file_label(path):
     """Expose only pinned public release filenames, never user-selected paths."""
     name = Path(path).name
@@ -65,7 +70,7 @@ def verify_file(path, expected):
     except OSError:
         raise ValueError(f"{label} could not be read. Check local file access, then rerun python scripts/setup_vega.py.") from None
     if hasher.hexdigest() != digest:
-        raise ValueError(f"{label} checksum mismatch. {recovery}")
+        raise ChecksumMismatch(f"{label} checksum mismatch. {recovery}")
 
 
 def verify_local_files(model_dir=DEFAULT_MODEL_DIR, reader_dir=DEFAULT_READER_DIR):
