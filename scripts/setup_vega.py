@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Explicit one-time pinned Vega/reader download; never reads grading data."""
 import argparse
+from contextlib import contextmanager
+import hashlib
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from grader.vega_runtime import (ChecksumMismatch, DEFAULT_MODEL_DIR, DEFAULT_READER_DIR, MODEL_FILES,
                                  READER_FILES, READER_REPOSITORY, READER_REVISION,
-                                 REPOSITORY, REVISION, setup_file_label, verify_file, verify_local_files)
+                                 REPOSITORY, REVISION, setup_file_label, verify_local_files)
 
 
 
@@ -35,45 +39,152 @@ def quarantine_partial(partial):
     return quarantine.name
 
 
+def checked_file_stat(path, *, missing_ok=False):
+    """Do not follow file-level links; an explicitly selected root may be linked."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise ValueError(f"{setup_file_label(path)} is missing; rerun setup.") from None
+    except OSError:
+        raise ValueError(f"{setup_file_label(path)} could not be inspected; check local file access.") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        raise ValueError(f"{setup_file_label(path)} must be a regular file without symbolic or hard links. "
+                         "Move the linked or special entry aside before rerunning setup.")
+    return info
+
+
+def assert_file_identity(path, info):
+    current = checked_file_stat(path)
+    if not os.path.samestat(current, info):
+        raise ValueError(f"{setup_file_label(path)} changed during setup; no replacement will be promoted. "
+                         "Check the local entry before rerunning setup.")
+
+
+@contextmanager
+def open_setup_file(path, *, writable=False):
+    """Hold one verified regular-file descriptor throughout download and hashing."""
+    initial = checked_file_stat(path, missing_ok=writable)
+    flags = os.O_RDWR if writable else os.O_RDONLY
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if initial is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    descriptor = None
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        with os.fdopen(descriptor, "r+b" if writable else "rb") as stream:
+            descriptor = None  # The stream now owns the descriptor.
+            opened = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or getattr(opened, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                raise ValueError(f"{setup_file_label(path)} must be an unlinked regular setup file.")
+            if initial is not None and not os.path.samestat(initial, opened):
+                raise ValueError(f"{setup_file_label(path)} changed while opening; rerun setup after checking the entry.")
+            assert_file_identity(path, opened)
+            yield stream
+    except OSError:
+        raise ValueError(f"{setup_file_label(path)} could not be safely opened or processed. "
+                         "Check local file access and rerun setup.") from None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def verify_open_file(stream, path, expected):
+    size, digest = expected
+    info = os.fstat(stream.fileno())
+    assert_file_identity(path, info)
+    if info.st_size != size:
+        raise ValueError(f"{setup_file_label(path)} is incomplete; rerun setup to resume the retained partial.")
+    stream.seek(0)
+    hasher = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+        hasher.update(chunk)
+    assert_file_identity(path, info)
+    if hasher.hexdigest() != digest:
+        raise ChecksumMismatch(f"{setup_file_label(path)} checksum mismatch. "
+                               "Move the corrupt file aside before rerunning setup.")
+    return info
+
+
 def install_files(directory, repository, revision, manifest, offline=False):
     """Only promote completely downloaded, hash-verified files into use."""
     for name, expected in manifest.items():
         path = directory / name
-        if path.is_file():
-            verify_file(path, expected)
+        if checked_file_stat(path, missing_ok=True) is not None:
+            with open_setup_file(path) as stream:
+                verify_open_file(stream, path, expected)
             continue
         partial = directory / (name + ".part")
-        size = expected[0]
-        present = partial.stat().st_size if partial.exists() else 0
-        if present > size:
-            raise ValueError(f"{setup_file_label(partial)} is larger than the pinned release. Move the corrupt target or .part file aside, then rerun python scripts/setup_vega.py.")
-        if present < size:
-            if offline:
-                raise ValueError("Vega setup is incomplete; offline verification cannot download missing files.")
-            directory.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(directory).free < size - present + 100 * 1024 * 1024:
-                raise ValueError("Insufficient disk space for the remaining Vega setup files.")
-            curl = shutil.which("curl")
-            if not curl:
-                raise ValueError("Install curl before running the explicit setup download.")
-            print(f"Downloading {repository}/{name} ({size:,} bytes).", flush=True)
-            url = f"https://huggingface.co/{repository}/resolve/{revision}/{name}?download=true"
-            completed = subprocess.run([
-                curl, "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
-                "--connect-timeout", "30", "--max-time", "21600", "--retry", "2",
-                "--retry-max-time", "21600", "--speed-time", "120", "--speed-limit", "1024",
-                "--max-filesize", str(size), "--continue-at", "-", "--output", str(partial), url,
-            ], check=False)
-            if completed.returncode:
-                raise ValueError("Download did not finish; run setup again to resume the retained .part file.")
+        initial = checked_file_stat(partial, missing_ok=True)
+        if initial is None and offline:
+            raise ValueError("Vega setup is incomplete; offline verification cannot download missing files.")
+        if initial is None:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ValueError("The local model directory could not be prepared; check local file access.") from None
+        opened = None
         try:
-            verify_file(partial, expected)
+            with open_setup_file(partial, writable=True) as stream:
+                opened = os.fstat(stream.fileno())
+                size, present = expected[0], opened.st_size
+                if present > size:
+                    raise ValueError(f"{setup_file_label(partial)} is larger than the pinned release. "
+                                     "Move the corrupt partial aside, then rerun python scripts/setup_vega.py.")
+                if present < size:
+                    if offline:
+                        raise ValueError("Vega setup is incomplete; offline verification cannot download missing files.")
+                    if shutil.disk_usage(directory).free < size - present + 100 * 1024 * 1024:
+                        raise ValueError("Insufficient disk space for the remaining Vega setup files.")
+                    curl = shutil.which("curl")
+                    if not curl:
+                        raise ValueError("Install curl before running the explicit setup download.")
+                    print(f"Downloading {repository}/{name} ({size:,} bytes).", flush=True)
+                    url = f"https://huggingface.co/{repository}/resolve/{revision}/{name}?download=true"
+                    stream.seek(present)
+                    assert_file_identity(partial, opened)
+                    completed = subprocess.run([
+                        curl, "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
+                        "--connect-timeout", "30", "--max-time", "21600",
+                        "--speed-time", "120", "--speed-limit", "1024",
+                        "--max-filesize", str(size), "--continue-at", str(present), "--output", "-", url,
+                    ], stdout=stream, check=False)
+                    assert_file_identity(partial, opened)
+                    if completed.returncode:
+                        raise ValueError("Download did not finish; run setup again to resume the retained .part file.")
+                verify_open_file(stream, partial, expected)
         except ChecksumMismatch:
+            # Windows cannot rename an open file. Identity is checked again
+            # after closing; never quarantine an entry swapped into its place.
+            assert_file_identity(partial, opened)
             folder = quarantine_partial(partial)
             raise ValueError(f"{setup_file_label(partial)} checksum mismatch. The corrupt partial was retained "
                              f"in {folder} beside the model files. Rerun python scripts/setup_vega.py "
                              "and approve a fresh download; no replacement was downloaded automatically.") from None
-        partial.replace(path)
+        assert_file_identity(partial, opened)
+        if checked_file_stat(path, missing_ok=True) is not None:
+            raise ValueError(f"{setup_file_label(path)} appeared during setup; the verified partial was retained.")
+        try:
+            partial.replace(path)
+        except OSError:
+            raise ValueError(f"{setup_file_label(partial)} could not be promoted; check local file access and rerun setup.") from None
+        assert_file_identity(path, opened)
+
+
+def download_needed(directory, manifest):
+    for name, expected in manifest.items():
+        if checked_file_stat(directory / name, missing_ok=True) is not None:
+            continue
+        partial = checked_file_stat(directory / (name + ".part"), missing_ok=True)
+        if partial is None or partial.st_size < expected[0]:
+            return True
+    return False
 
 
 def main(argv=None):
@@ -86,11 +197,10 @@ def main(argv=None):
     model_dir, reader_dir = args.model_dir.expanduser().resolve(), args.reader_dir.expanduser().resolve()
     if reader_dir.name != "Qwen3.5-0.8B":
         parser.error("The calibrated reader directory must be named Qwen3.5-0.8B.")
-    needs_download = any(not (directory / name).is_file()
-                         and (not (directory / (name + ".part")).is_file()
-                              or (directory / (name + ".part")).stat().st_size < expected[0])
-                         for directory, manifest in ((model_dir, MODEL_FILES), (reader_dir, READER_FILES))
-                         for name, expected in manifest.items())
+    try:
+        needs_download = download_needed(model_dir, MODEL_FILES) or download_needed(reader_dir, READER_FILES)
+    except ValueError as exc:
+        parser.exit(1, str(exc) + "\n")
     if needs_download and not args.offline and not args.yes:
         try:
             answer = input("Download the pinned Vega and Qwen3.5-0.8B setup files from Hugging Face (about 1.84 GB total)? [y/N] ")
@@ -104,8 +214,10 @@ def main(argv=None):
         verify_local_files(model_dir, reader_dir)
     except KeyboardInterrupt:
         parser.exit(130, "\nSetup stopped. Run it again to resume the retained .part files.\n")
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         parser.exit(1, str(exc) + "\n")
+    except OSError:
+        parser.exit(1, "Local setup file access failed. Check the selected model directories and retry.\n")
     print("Vega and its calibrated Qwen3.5-0.8B reader are complete and SHA-256 verified.")
     print("Start scripts/run_vega.py separately. Runtime never downloads files.")
 

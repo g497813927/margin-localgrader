@@ -1,5 +1,6 @@
 """Integrity and offline behavior of the explicit Vega setup command."""
 import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,15 +36,18 @@ def test_download_uses_immutable_url_and_verifies_before_promotion(tmp_path, mon
     calls = []
     monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/usr/bin/curl")
     monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
-    def download(command, **_):
+    def download(command, *, stdout, **_):
         calls.append(command)
-        (tmp_path / "weights.bin.part").write_bytes(b"synthetic weights")
+        stdout.write(b"synthetic weights")
+        stdout.flush()
         assert not (tmp_path / "weights.bin").exists()
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(setup_vega.subprocess, "run", download)
     setup_vega.install_files(tmp_path, "org/repo", "immutable-sha", manifest())
     assert calls[0][-1] == "https://huggingface.co/org/repo/resolve/immutable-sha/weights.bin?download=true"
-    assert "--continue-at" in calls[0]
+    assert calls[0][calls[0].index("--continue-at") + 1] == "0"
+    assert calls[0][calls[0].index("--output") + 1] == "-"
+    assert "--retry" not in calls[0]
     assert (tmp_path / "weights.bin").read_bytes() == b"synthetic weights"
     assert not (tmp_path / "weights.bin.part").exists()
 
@@ -225,12 +229,177 @@ def test_retry_after_quarantine_requires_consent_then_downloads_fresh(tmp_path, 
     monkeypatch.setattr("builtins.input", lambda *_: "yes")
     monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/usr/bin/curl")
     monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
-    def fresh_download(command, **_):
-        partial = model / "weights.bin.part"
-        assert not partial.exists()
-        partial.write_bytes(b"synthetic weights")
+    def fresh_download(command, *, stdout, **_):
+        assert stdout.tell() == 0
+        assert command[command.index("--continue-at") + 1] == "0"
+        stdout.write(b"synthetic weights")
+        stdout.flush()
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(setup_vega.subprocess, "run", fresh_download)
     setup_vega.main(args)
     assert (model / "weights.bin").read_bytes() == b"synthetic weights"
     assert retained.read_bytes() == b"corrupted weights"
+
+
+def symlink_or_skip(link, target):
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("Creating symlinks is unavailable on this test host")
+
+
+@pytest.mark.parametrize("suffix", ["", ".part"])
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_existing_and_dangling_file_symlinks_never_reach_download(tmp_path, monkeypatch, suffix, target_exists):
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    outside = tmp_path / "outside"
+    if target_exists:
+        outside.write_bytes(b"KEEP")
+    symlink_or_skip(model_dir / ("weights.bin" + suffix), outside)
+    download = Mock()
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError, match="regular file"):
+        setup_vega.install_files(model_dir, "repo", "revision", manifest())
+    download.assert_not_called()
+    assert outside.read_bytes() == b"KEEP" if target_exists else not outside.exists()
+
+
+def test_hardlinked_partial_never_reaches_download(tmp_path, monkeypatch):
+    import os
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"KEEP")
+    os.link(outside, model_dir / "weights.bin.part")
+    download = Mock()
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError, match="hard links"):
+        setup_vega.install_files(model_dir, "repo", "revision", manifest())
+    assert outside.read_bytes() == b"KEEP"
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("no_follow_available", [False, True])
+def test_link_swap_during_open_cannot_redirect_writes(tmp_path, monkeypatch, existing, no_follow_available):
+    import os
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"KEEP")
+    partial = tmp_path / "weights.bin.part"
+    probe = tmp_path / "symlink-probe"
+    symlink_or_skip(probe, outside)
+    probe.unlink()
+    if existing:
+        partial.write_bytes(b"syn")
+    if not no_follow_available:
+        monkeypatch.delattr(setup_vega.os, "O_NOFOLLOW", raising=False)
+    original_open = os.open
+    def swapped_open(path, flags, *args, **kwargs):
+        if Path(path) == partial:
+            if partial.exists():
+                partial.unlink()
+            partial.symlink_to(outside)
+        return original_open(path, flags, *args, **kwargs)
+    monkeypatch.setattr(setup_vega.os, "open", swapped_open)
+    download = Mock()
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert outside.read_bytes() == b"KEEP"
+    download.assert_not_called()
+
+
+def test_path_swap_after_open_keeps_stdout_on_original_file(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"KEEP")
+    partial = tmp_path / "weights.bin.part"
+    partial.write_bytes(b"syn")
+    probe = tmp_path / "symlink-probe"
+    symlink_or_skip(probe, outside)
+    probe.unlink()
+    monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/mock/curl")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    def download(command, *, stdout, **_):
+        assert command[command.index("--continue-at") + 1] == "3"
+        # Windows may deny renaming open handles. That denial itself prevents
+        # redirection; the portable pre-open race tests above cover that host.
+        try:
+            partial.rename(tmp_path / "held-original")
+        except PermissionError:
+            pytest.skip("This host locks open files against path replacement")
+        partial.symlink_to(outside)
+        stdout.write(b"thetic weights")
+        stdout.flush()
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert outside.read_bytes() == b"KEEP"
+    assert (tmp_path / "held-original").read_bytes() == b"synthetic weights"
+    assert not (tmp_path / "weights.bin").exists()
+
+
+def test_interrupted_stdout_download_resumes_exactly_from_retained_bytes(tmp_path, monkeypatch):
+    partial = tmp_path / "weights.bin.part"
+    partial.write_bytes(b"syn")
+    monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/mock/curl")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    offsets = []
+    def download(command, *, stdout, **_):
+        offset = int(command[command.index("--continue-at") + 1])
+        offsets.append(offset)
+        assert stdout.tell() == offset
+        stdout.write(b"thet" if len(offsets) == 1 else b"ic weights")
+        stdout.flush()
+        return SimpleNamespace(returncode=18 if len(offsets) == 1 else 0)
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError, match="resume"):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert partial.read_bytes() == b"synthet"
+    setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert offsets == [3, 7]
+    assert (tmp_path / "weights.bin").read_bytes() == b"synthetic weights"
+    assert not partial.exists()
+
+
+def test_final_path_that_appears_during_transfer_is_not_overwritten(tmp_path, monkeypatch):
+    final = tmp_path / "weights.bin"
+    monkeypatch.setattr(setup_vega.shutil, "which", lambda _: "/mock/curl")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    def download(command, *, stdout, **_):
+        final.write_bytes(b"KEEP")
+        stdout.write(b"synthetic weights")
+        stdout.flush()
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(setup_vega.subprocess, "run", download)
+    with pytest.raises(ValueError, match="appeared during setup"):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+    assert final.read_bytes() == b"KEEP"
+    assert (tmp_path / "weights.bin.part").read_bytes() == b"synthetic weights"
+
+
+def test_windows_reparse_point_is_rejected_even_when_marked_regular(tmp_path, monkeypatch):
+    import stat
+    path = tmp_path / "weights.bin.part"
+    path.write_bytes(b"KEEP")
+    original = Path.lstat
+    def reparse(current, *args, **kwargs):
+        if current == path:
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_file_attributes=0x400)
+        return original(current, *args, **kwargs)
+    monkeypatch.setattr(Path, "lstat", reparse)
+    with pytest.raises(ValueError, match="regular file"):
+        setup_vega.checked_file_stat(path)
+    assert path.read_bytes() == b"KEEP"
+
+
+def test_unsafe_file_open_error_is_sanitized(tmp_path, monkeypatch):
+    def denied(*_args, **_kwargs):
+        raise OSError("PRIVATE_LOCAL_PATH")
+    monkeypatch.setattr(setup_vega.os, "open", denied)
+    with pytest.raises(ValueError) as error:
+        with setup_vega.open_setup_file(tmp_path / "engine.safetensors.part", writable=True):
+            pytest.fail("Unsafe open must fail before yielding a handle")
+    assert "PRIVATE" not in str(error.value) and str(tmp_path) not in str(error.value)
+    assert "engine.safetensors.part" in str(error.value)
