@@ -196,14 +196,16 @@ def test_context_rejects_invalid_sizes(size):
         runtime.validate_context(size)
 
 
-def test_runtime_accepts_pinned_torch_platform_build_suffix(monkeypatch):
+@pytest.mark.parametrize("mismatched", ["laya", "vegaml", "torch", "transformers"])
+def test_runtime_accepts_only_manifest_versions_with_torch_build_suffix(monkeypatch, mismatched):
     from grader.dependency_pins import pinned_version
-    versions = {"laya": "0.5.6", "vegaml": "0.20.5",
+    versions = {"laya": pinned_version(runtime.ROOT / "requirements-laya.txt", "laya"),
+                "vegaml": pinned_version(runtime.ROOT / "requirements-vega.txt", "vegaml"),
                 "torch": pinned_version(runtime.ROOT / "requirements-candidates.txt", "torch") + "+cpu",
                 "transformers": pinned_version(runtime.ROOT / "requirements-candidates.txt", "transformers")}
     monkeypatch.setattr(runtime, "version", versions.__getitem__)
     runtime.verify_runtime_versions()
-    versions["vegaml"] = "0.20.4"
+    versions[mismatched] = "0.0.0"
     with pytest.raises(RuntimeError, match="requirements-vega"):
         runtime.verify_runtime_versions()
 

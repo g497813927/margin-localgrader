@@ -136,7 +136,10 @@ def validate_context(max_context):
 
 def verify_runtime_versions():
     from grader.dependency_pins import pinned_version
-    pins = {"laya": "0.5.6", "vegaml": "0.20.5"}
+    pins = {
+        "laya": pinned_version(ROOT / "requirements-laya.txt", "laya"),
+        "vegaml": pinned_version(ROOT / "requirements-vega.txt", "vegaml"),
+    }
     for name in ("torch", "transformers"):
         pins[name] = pinned_version(ROOT / "requirements-candidates.txt", name)
     for name, expected in pins.items():
