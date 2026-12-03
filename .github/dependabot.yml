@@ -34,6 +34,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # Keep the Java runtimes on JDK 21 while allowing minor and patch updates.
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: maven
     directory: /runtimes/student-maven
     schedule:
