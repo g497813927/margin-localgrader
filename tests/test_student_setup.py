@@ -296,6 +296,19 @@ def test_jacoco_setup_versions_match_offline_runtime_commands():
         assert set(re.findall(r"toolVersion\s*=\s*['\"]([0-9.]+)['\"]", source)) == expected, name
 
 
+def test_maven_dependency_setup_goals_match_manifest_version():
+    namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+    pom = ET.parse(ROOT / "runtimes/student-maven/pom.xml")
+    versions = [plugin.findtext("m:version", namespaces=namespace)
+                for plugin in pom.findall(".//m:plugin", namespace)
+                if plugin.findtext("m:artifactId", namespaces=namespace) == "maven-dependency-plugin"]
+    assert len(versions) == 1
+    source = (ROOT / "runtimes/student-maven/Dockerfile").read_text()
+    goals = re.findall(r"maven-dependency-plugin:([0-9.]+):go-offline", source)
+    # Both the explicit-version and default-version seed must use the new plugin.
+    assert goals == versions * 2
+
+
 def test_direct_java_downloads_are_pinned_and_verified_before_install():
     source = (ROOT / "runtimes/student-java/Dockerfile").read_text()
     downloads = re.findall(r"curl ([^\n]+) -o ([a-z]+\.jar);", source)
