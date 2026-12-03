@@ -14,12 +14,12 @@ COPY student-build-tools/seed-src /opt/margin/seed/src
 COPY student-build-tools/BuildReport.java /opt/margin/BuildReport.java
 RUN /opt/maven/bin/mvn --batch-mode --no-transfer-progress -f /opt/margin/seed/pom.xml \
     -Dmaven.repo.local=/opt/margin/m2 -Dfile.encoding=UTF-8 \
-    org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline \
+    org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline \
     org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test \
     org.jacoco:jacoco-maven-plugin:0.8.16:report && \
     /opt/maven/bin/mvn --batch-mode --no-transfer-progress -f /opt/margin/seed/pom-defaults.xml \
     -Dmaven.repo.local=/opt/margin/m2 -Dfile.encoding=UTF-8 \
-    org.apache.maven.plugins:maven-dependency-plugin:3.9.0:go-offline \
+    org.apache.maven.plugins:maven-dependency-plugin:3.11.0:go-offline \
     org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test \
     org.jacoco:jacoco-maven-plugin:0.8.16:report && \
     rm -rf /opt/margin/seed/target && chmod -R a+rX /opt/margin
