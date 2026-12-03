@@ -67,9 +67,9 @@ def assert_file_identity(path, info, *, allowed_links=(1,)):
 
 
 @contextmanager
-def open_setup_file(path, *, writable=False):
+def open_setup_file(path, *, writable=False, allowed_links=(1,)):
     """Hold one verified regular-file descriptor throughout download and hashing."""
-    initial = checked_file_stat(path, missing_ok=writable)
+    initial = checked_file_stat(path, missing_ok=writable, allowed_links=allowed_links)
     flags = os.O_RDWR if writable else os.O_RDONLY
     flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     if initial is None:
@@ -80,12 +80,12 @@ def open_setup_file(path, *, writable=False):
         with os.fdopen(descriptor, "r+b" if writable else "rb") as stream:
             descriptor = None  # The stream now owns the descriptor.
             opened = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink not in allowed_links
                     or getattr(opened, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
                 raise ValueError(f"{setup_file_label(path)} must be an unlinked regular setup file.")
             if initial is not None and not os.path.samestat(initial, opened):
                 raise ValueError(f"{setup_file_label(path)} changed while opening; rerun setup after checking the entry.")
-            assert_file_identity(path, opened)
+            assert_file_identity(path, opened, allowed_links=allowed_links)
             yield stream
     except OSError:
         raise ValueError(f"{setup_file_label(path)} could not be safely opened or processed. "
@@ -98,17 +98,17 @@ def open_setup_file(path, *, writable=False):
                 pass
 
 
-def verify_open_file(stream, path, expected):
+def verify_open_file(stream, path, expected, *, allowed_links=(1,)):
     size, digest = expected
     info = os.fstat(stream.fileno())
-    assert_file_identity(path, info)
+    assert_file_identity(path, info, allowed_links=allowed_links)
     if info.st_size != size:
         raise ValueError(f"{setup_file_label(path)} is incomplete; rerun setup to resume the retained partial.")
     stream.seek(0)
     hasher = hashlib.sha256()
     for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
         hasher.update(chunk)
-    assert_file_identity(path, info)
+    assert_file_identity(path, info, allowed_links=allowed_links)
     if hasher.hexdigest() != digest:
         raise ChecksumMismatch(f"{setup_file_label(path)} checksum mismatch. "
                                "Move the corrupt file aside before rerunning setup.")
@@ -136,7 +136,7 @@ def link_no_clobber(source, target):
         os.link(source, target)
 
 
-def promote_verified_partial(partial, target, verified):
+def promote_verified_partial(partial, target, verified, expected):
     """Pin the verified inode before atomic, no-clobber publication."""
     assert_file_identity(partial, verified)
     published = False
@@ -148,6 +148,11 @@ def promote_verified_partial(partial, target, verified):
         with tempfile.TemporaryDirectory(prefix=".vega-promote-", dir=partial.parent) as folder:
             staged = Path(folder) / "verified.part"
             link_no_clobber(partial, staged)
+            assert_file_identity(staged, verified, allowed_links=(2,))
+            # Recheck bytes through this pinned staged inode immediately before
+            # publication. Only this private, owned pair permits two hard links.
+            with open_setup_file(staged, allowed_links=(2,)) as stream:
+                verify_open_file(stream, staged, expected, allowed_links=(2,))
             assert_file_identity(staged, verified, allowed_links=(2,))
             assert_file_identity(partial, verified, allowed_links=(2,))
             try:
@@ -227,7 +232,7 @@ def install_files(directory, repository, revision, manifest, offline=False):
             raise ValueError(f"{setup_file_label(partial)} checksum mismatch. The corrupt partial was retained "
                              f"in {folder} beside the model files. Rerun python scripts/setup_vega.py "
                              "and approve a fresh download; no replacement was downloaded automatically.") from None
-        promote_verified_partial(partial, path, opened)
+        promote_verified_partial(partial, path, opened, expected)
 
 
 def download_needed(directory, manifest):

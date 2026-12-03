@@ -532,3 +532,29 @@ def test_runtime_rejects_linked_weights_before_importing_models(pinned_bundle, m
     with pytest.raises(ValueError, match="regular file without"):
         runtime.load_runtime(model, reader, "cpu", runtime.DEFAULT_CONTEXT)
     versions.assert_not_called()
+
+
+@pytest.mark.parametrize("mutation", [None, "model_in_place", "reader_in_place", "model_replaced", "reader_replaced"])
+def test_runtime_rechecks_pinned_files_after_model_construction(pinned_bundle, monkeypatch, mutation):
+    model, reader, payload, _ = pinned_bundle
+    agent = SimpleNamespace(vega=SimpleNamespace(engine=SimpleNamespace(cfg={"max_len": runtime.DEFAULT_CONTEXT})),
+                            predict=Mock())
+
+    def construct(**_):
+        if mutation is not None:
+            path = model / "engine.safetensors" if mutation.startswith("model") else reader / "config.json"
+            if mutation.endswith("replaced"):
+                path.rename(path.with_suffix(".original"))
+            path.write_bytes(b"x" * len(payload))
+        return agent
+
+    constructor = Mock(side_effect=construct)
+    monkeypatch.setitem(sys.modules, "laya", SimpleNamespace(VegaAgent=constructor))
+    monkeypatch.setattr(runtime, "verify_runtime_versions", Mock())
+    if mutation is None:
+        assert runtime.load_runtime(model, reader, "cpu", runtime.DEFAULT_CONTEXT) is agent
+    else:
+        with pytest.raises(runtime.ChecksumMismatch):
+            runtime.load_runtime(model, reader, "cpu", runtime.DEFAULT_CONTEXT)
+    constructor.assert_called_once()
+    agent.predict.assert_not_called()

@@ -530,3 +530,23 @@ def test_hardlink_without_follow_symlinks_keyword_is_atomic(tmp_path, monkeypatc
         assert target.stat().st_nlink == 1
     assert len(calls) == 2
     assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+def test_mutation_after_initial_hash_is_rejected_before_publication(tmp_path, monkeypatch):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    native_link = os.link
+    def mutate_after_staging(source, destination, **kwargs):
+        result = native_link(source, destination, **kwargs)
+        if Path(source) == partial:
+            # The name and inode are unchanged, so only a fresh digest catches it.
+            partial.write_bytes(b"corrupted weights")
+        return result
+    monkeypatch.setattr(setup_vega.os, "link", mutate_after_staging)
+    with pytest.raises(vega_runtime.ChecksumMismatch):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert not target.exists()
+    assert partial.read_bytes() == b"corrupted weights"
+    assert partial.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".vega-promote-*"))

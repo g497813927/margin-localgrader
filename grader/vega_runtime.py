@@ -174,6 +174,9 @@ def load_runtime(model_dir, reader_dir, device, max_context):
                       max_len=max_context, mode="engine", token=False)
     if agent.vega.engine.cfg["max_len"] != max_context:
         raise RuntimeError("The local Vega context configuration was not applied.")
+    # The upstream loader reopens paths. Detect changes during construction
+    # before exposing the runtime; this is not a filesystem immutability claim.
+    verify_local_files(model_dir, reader_dir)
     return agent
 
 
