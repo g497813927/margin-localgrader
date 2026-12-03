@@ -301,6 +301,41 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.throws(()=>test.exportResult(),/Compare a submission/);
   }
 
+  // Optional Vega can be discovered and managed without changing the four defaults.
+  {
+    const {test,get,requests,pending}=setup();
+    const defaults={rubric:{title:'',instructions:'',criteria:[]},grading_guidance:'',comparison_models:[...test.currentModels(),test.modelSettings({provider:'systemone',endpoint:'http://127.0.0.1:1236/v1/systemone',model:'startlux-test'}),test.modelSettings({provider:'systemone',endpoint:'http://127.0.0.1:1238/v1/systemone',model:'d3-test'})],explanation_settings:test.state.explanationSettings};
+    const classic=['laya','clef','startlux','d3'];
+    const vega={id:'vega',name:'Laya / Vega',description:'Optional local decision model',service_id:'vega',settings:test.modelSettings({provider:'systemone',endpoint:'http://127.0.0.1:1239/v1/systemone',model:'laya-vega',display_name:'Laya / Vega'})};
+    const catalog={models:[...defaults.comparison_models.map((settings,index)=>({id:classic[index],name:settings.model,description:'Local preset',settings})),vega]};
+    const workspace={schema_version:1,models:defaults.comparison_models.map((settings,index)=>({id:'default-'+index,enabled:true,preset_id:classic[index],settings})),explanation_settings:test.state.explanationSettings};
+    const initializing=test.init();
+    respond(requests.find(r=>r.url==='/api/defaults'),defaults);respond(requests.find(r=>r.url==='/api/model-catalog'),catalog);respond(requests.find(r=>r.url==='/api/workspace'),{workspace,saved:false});await initializing;
+    assert.equal(test.state.catalog.length,5);assert.equal(test.state.models.length,4);
+    assert.deepEqual(Array.from(test.state.models,entry=>entry.preset_id),classic);
+    get('model-search').value='vega';get('model-search').listeners.get('input')();
+    assert.equal(get('model-search-results').children.length,1);assert.match(get('model-search-results').textContent,/Laya \/ Vega/);
+    get('model-search-results').querySelector('button').click();
+    assert.equal(test.state.models.length,5);assert.equal(test.state.models.at(-1).preset_id,'vega');
+    const snapshot=JSON.parse(JSON.stringify(test.workspaceSnapshot()));
+    const saving=test.workspaceAction('save');
+    assert.equal(pending().options.method,'PUT');assert.equal(JSON.parse(pending().options.body).models.at(-1).preset_id,'vega');
+    respond(pending(),{workspace:snapshot,saved:true});await saving;
+    test.removeModel(test.state.models.at(-1).id);
+    const importing=test.workspaceAction('import',{size:1000,text:async()=>JSON.stringify(snapshot)});await tick();
+    assert.equal(pending().url,'/api/workspace/validate');respond(pending(),{workspace:snapshot});await importing;
+    assert.equal(test.state.models.length,5);assert.equal(test.state.models.at(-1).settings.endpoint,'http://127.0.0.1:1239/v1/systemone');
+    const services=['clef','startlux','d3','ollama','vega'].map(id=>({id,name:id==='vega'?'Laya / Vega':id,status:'stopped',ready:false,owned:false,can_start:true,can_stop:false}));
+    const checking=test.refreshRuntimes();respond(pending(),{services:[...services,{id:'unknown',name:'Unrecognized server'}]});await checking;
+    assert.equal(test.state.services.length,5);assert.equal(get('runtime-list').children.length,5);assert.equal(get('start-runtime-vega').disabled,false);
+    const starting=get('start-runtime-vega').click();assert.equal(pending().url,'/api/runtimes/vega/start');
+    const running={...services.at(-1),status:'running',ready:true,owned:true,can_start:false,can_stop:true};
+    respond(pending(),{service:running});await starting;
+    assert.equal(pending().url,'/api/runtimes');respond(pending(),{services:[...services.slice(0,-1),running]});await tick();test.stopRuntimePolling();
+    assert.equal(test.state.services.at(-1).ready,true);assert.equal(get('stop-runtime-vega').disabled,false);
+    assert.equal(get('start-runtime-vega').disabled,true);
+  }
+
   {
     const {test,get,result,pending}=setup();test.bindEvents();
     get('submission-text').value='Synthetic test text';
@@ -331,7 +366,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     test.bindEvents();get('submission-text').value='Synthetic student text';get('submission-name').value='Synthetic student';
     const grading=test.grade();
     assert.equal(pending().url,'/api/compare');assert.equal(test.activeRequests.size,1);
-    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'3');
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
     assert.ok(JSON.parse(pending().options.body).models.every(model => model.scoring_mode === 'suggest'),'Provisional suggestions are the default for both models');
     const previous=test.state.revision;
     windowEvents.get('pagehide')();
@@ -372,7 +407,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const b = {...a,total:0,percentage:0,scored_criteria:1,review_required_criteria:0,status:'suggested',criteria:[confidentZero]};
     get('submission-text').value='Synthetic assessment fixture';
     const grading=test.grade();
-    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'3');
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
     assert.ok(JSON.parse(pending().options.body).models.every(model => model.scoring_mode === scoringMode));
     pending().resolve({ok:true,json:async()=>({results:[{label:'A',ok:true,result:a},{label:'B',ok:true,result:b}],comparison:[{id:'c',name:scenario.name,model_a_points:withheld ? null : topLevel[2],model_b_points:0,disagrees:withheld ? null : topLevel[2] !== 0}]})});
     await grading;
@@ -489,6 +524,21 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     const endpoint=JSON.parse(JSON.stringify(replacement));endpoint.models[0].settings.endpoint='https://remote.example/v1/systemone';assert.throws(()=>test.normalizeWorkspace(endpoint),/loopback/);
     assert.doesNotMatch(original,/localStorage|sessionStorage|indexedDB/);
   }
+  // Existing settings files have no display-contract field. Loading them in
+  // the updated page preserves the settings while every new grade sends v4.
+  {
+    const {test,get,pending}=setup();test.bindEvents();
+    const saved={schema_version:1,models:[{id:'saved-vega',enabled:true,preset_id:'vega',settings:{provider:'systemone',display_name:'Saved local reviewer',endpoint:'http://127.0.0.1:1239/v1/systemone',model:'laya-vega',confidence_threshold:0.72,scoring_mode:'strict_review',max_input_chars:50000}}],explanation_settings:{enabled:false,model:'qwen38-27b:q4_k_m'}};
+    const loading=test.workspaceAction('load');respond(pending(),{workspace:saved,saved:true});await loading;
+    assert.deepEqual(JSON.parse(JSON.stringify(test.currentModels())),[saved.models[0].settings]);
+    get('submission-text').value='Synthetic evidence for a saved workspace.';
+    const grading=test.grade();
+    assert.equal(pending().options.headers['X-Margin-Scoring-Version'],'4');
+    assert.deepEqual(JSON.parse(pending().options.body).models,[saved.models[0].settings]);
+    respond(pending(),{results:[{label:'Saved reviewer',ok:false,error:'Synthetic unavailable'}],comparison:[]});await grading;
+    assert.equal(Object.hasOwn(test.workspaceSnapshot().models[0].settings,'scoring_version'),false,'Display contract is not a persisted model preference');
+  }
+
   // Local catalog search and bundled-runtime controls never invoke arbitrary endpoints or commands.
   {
     const {test,get,pending,requests,windowEvents}=setup();
@@ -723,6 +773,149 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(rows[2][headers.indexOf('Advisory best-fit rubric points')],'');
     assert.equal(requests.filter(request=>request.url==='/api/compare').length,1);
   }
+  // Explicit model abstention is a successful response with no grade, not an
+  // unavailable server or an assigned low score. Advisory review is independent.
+  for (const variant of ['one','all','failure','withheld','missing-abstention-flag']) {
+    const {test,get,result,pending,requests}=setup();
+    test.state.models[0]=configEntry(test,1,{provider:'systemone',model:'laya-vega',endpoint:'http://127.0.0.1:1239/v1/systemone'});
+    test.state.models[2]=configEntry(test,3,{provider:'systemone',model:'startlux-test',endpoint:'http://127.0.0.1:1236/v1/systemone'});
+    test.state.models[3]=configEntry(test,4,{provider:'systemone',model:'d3-test',endpoint:'http://127.0.0.1:1238/v1/systemone'});
+    test.state.explanationSettings={enabled:true,model:'qwen38-27b:q4_k_m'};
+    const abstained={...result.criteria[0],status:'abstained',model_abstained:true,points:null,level_id:null,level_label:null,needs_review:true,review_reason:'Explicit uncertainty response.',top_choice:{id:'yes',label:'Demonstrated',points:9,probability:0.55},probabilities:[{id:'yes',label:'Demonstrated',points:9,probability:0.55},{id:'no',label:'Not demonstrated',points:0,probability:0.45}]};
+    const assigned={...result.criteria[0],status:'suggested',model_abstained:false,points:9,level_id:'yes',level_label:'Demonstrated',confidence:0.9,probabilities:[]};
+    const entries=test.state.models.map((model,index)=>({label:'Model '+index,ok:true,result:{...result,provider:'systemone',model:model.settings.model,status:index===0||variant==='all'?'abstained':'suggested',total:index===0||variant==='all'?null:9,criteria:[index===0||variant==='all'?{...abstained}:{...assigned}]}}));
+    if(variant==='failure')entries[3]={label:'Failed local model',ok:false,error:'Local server unavailable'};
+    if(variant==='withheld')entries[3].result={...entries[3].result,status:'review_required',total:null,criteria:[{...assigned,status:'review_required',points:null,level_id:null}]};
+    if(variant==='missing-abstention-flag')entries[0].result.criteria[0].model_abstained=false;
+    const originalResults=JSON.parse(JSON.stringify(entries));
+    test.bindEvents();get('submission-text').value='Synthetic evidence for independent review.';
+    const grading=test.grade();respond(pending(),{results:entries,comparison:[{id:'c',disagrees:variant==='all'?null:false,comparison_receipt:'signed-abstention'}],warnings:[]});await grading;
+    const eligible=variant==='one'||variant==='all';
+    assert.equal(requests.length,eligible?2:1,variant+' eligibility');
+    const content=get('results-content'), blocks=content.querySelectorAll('.model-decision-block');
+    if(variant!=='missing-abstention-flag'){
+      assert.match(blocks[0].textContent,/Abstained — no score/);assert.doesNotMatch(blocks[0].textContent,/Review required/);
+      assert.equal(blocks[0].querySelectorAll('.criterion-score').length,0);
+      const diagnostics=blocks[0].querySelector('.probabilities');assert.notEqual(diagnostics.open,true,'Abstention diagnostics start collapsed');
+      assert.match(diagnostics.textContent,/Diagnostic level probabilities/);assert.match(diagnostics.textContent,/not accepted ratings or a grade/);
+      assert.equal(blocks[0].children.some(child=>child.className==='top-preference'),false,'Diagnostic top preference is not shown as a selected rating');
+      assert.equal(content.querySelectorAll('.comparison-score')[0].textContent,'— / 9');
+      assert.match(content.textContent,/The model responded; no total was assigned/);
+    }
+    if(!eligible){assert.equal(test.state.explanations.length,0);continue;}
+    assert.equal(pending().url,'/api/explain');const body=JSON.parse(pending().options.body);
+    assert.equal(body.decisions.length,4);assert.equal(body.decisions[0].abstained,true);assert.equal(body.decisions[0].level_id,null);assert.equal(body.decisions[0].points,null);
+    assert.equal(body.decisions[0].endpoint,'http://127.0.0.1:1239/v1/systemone');
+    assert.ok(body.decisions.every((row,index)=>row.ok&&row.abstained===(index===0||variant==='all')));
+    assert.equal(test.state.explanations[0].mode,'abstention');assert.match(content.textContent,/independently reviewing which rubric level fits after a model abstained/);
+    const instructor=content.querySelectorAll('input')[0];instructor.value='7';instructor.listeners.get('input')();
+    respond(pending(),{status:'ok',mode:'abstention',verdict:'best_fit',criterion_id:'c',model:'qwen38-27b:q4_k_m',best_fit_level:{level_id:'yes',label:'Demonstrated',points:9},explanation:'The evidence supports this rubric level.',evidence:[],advisory_only:true});await tick();
+    assert.match(content.textContent,/Independent advisory review after an abstention/);assert.doesNotMatch(content.textContent,/Agrees with the shared rating/);
+    assert.equal(get('final-total').textContent,'7');
+    const exported=test.exportResult();assert.deepEqual(JSON.parse(JSON.stringify(exported.results)),originalResults);assert.equal(exported.review.total,7);
+    const rows=test.resultCsvRows(exported),headers=rows[0];
+    assert.equal(rows[1][headers.indexOf('Model A status')],'abstained');assert.equal(rows[1][headers.indexOf('Model A score')],'');
+    assert.equal(rows[2][headers.indexOf('Model A status')],'abstained');assert.equal(rows[2][headers.indexOf('Model A score')],'');
+    assert.equal(rows[1][headers.indexOf('Explanation mode')],'abstention');assert.equal(rows[1][headers.indexOf('Advisory best-fit rubric points')],9);
+  }
+  {
+    const {test,get,result}=setup();
+    test.state.rubric.criteria.push({...test.state.rubric.criteria[0],id:'second',name:'Second criterion'});
+    const abstained={...result.criteria[0],status:'abstained',model_abstained:true,points:null,level_id:null,level_label:null};
+    const assigned={...result.criteria[0],id:'second',name:'Second criterion',status:'suggested',points:9,level_id:'yes',level_label:'Demonstrated',confidence:0.9,probabilities:[]};
+    test.state.result={...result,rubric:test.state.rubric,max_points:18,total:null,status:'abstained',criteria:[abstained,assigned]};
+    test.state.comparison={results:[{label:'Vega',ok:true,result:test.state.result}],comparison:[]};test.renderResults();
+    const content=get('results-content');assert.equal(content.querySelector('.comparison-score').textContent,'— / 18');
+    assert.equal(content.querySelectorAll('.criterion-score').length,1);assert.match(content.querySelector('.criterion-score').textContent,/9\/ 9/);
+    assert.match(content.textContent,/Abstained on 1 of 2 criteria/);
+  }
+
+  // Suggest mode may show an app-derived probability preference while keeping
+  // native abstention explicit and sending that abstention to advisory review.
+  for (const [appPoints,otherPoints] of [[2,1],[2,2],[0,0]]) {
+    const {test,get,result,pending,requests}=setup();
+    const levels=[{id:'above',label:'Above',points:2,description:''},{id:'competent',label:'Competent',points:1,description:''},{id:'missing',label:'Missing',points:0,description:''}];
+    test.state.rubric={title:'Synthetic rubric',instructions:'',criteria:[{id:'c',name:'Clarity',description:'Assess clear expression.',levels}]};
+    test.state.models=[configEntry(test,1,{provider:'systemone',model:'laya-vega',endpoint:'http://127.0.0.1:1239/v1/systemone'}),configEntry(test,2,{provider:'systemone',model:'clef-test',endpoint:'http://127.0.0.1:1235/v1/systemone'}),configEntry(test,3,{provider:'systemone',model:'startlux-test',endpoint:'http://127.0.0.1:1236/v1/systemone'}),configEntry(test,4,{provider:'systemone',model:'d3-test',endpoint:'http://127.0.0.1:1238/v1/systemone'})];
+    test.state.explanationSettings={enabled:true,model:'qwen38-27b:q4_k_m'};
+    const chosen=levels.find(level=>level.points===appPoints),other=levels.find(level=>level.points===otherPoints);
+    const probabilities=levels.map(level=>({...level,probability:appPoints===2?{above:.5307,competent:.4522,missing:.0171}[level.id]:{above:.0171,competent:.4522,missing:.5307}[level.id]}));
+    const appRow={id:'c',name:'Clarity',max_points:2,status:'provisional',model_abstained:true,suggestion_source:'probability_preference',points:chosen.points,level_id:chosen.id,level_label:chosen.label,confidence:.5307,needs_review:true,review_reason:'Native model confidence rule was not met.',top_choice:{...chosen,probability:.5307},probabilities};
+    const otherRow={...appRow,status:'suggested',model_abstained:false,suggestion_source:undefined,points:other.points,level_id:other.id,level_label:other.label,needs_review:false,confidence:.9};
+    const entries=test.state.models.map((model,index)=>({label:'Model '+index,ok:true,result:{...result,rubric:test.state.rubric,max_points:2,total:index?otherPoints:appPoints,status:index?'suggested':'provisional',model:model.settings.model,provider:'systemone',criteria:[index?otherRow:appRow]}}));
+    const original=JSON.parse(JSON.stringify(entries));test.bindEvents();get('submission-text').value='Synthetic evidence';
+    const grading=test.grade();respond(pending(),{results:entries,comparison:[{id:'c',disagrees:appPoints!==otherPoints,comparison_receipt:'signed-native-abstention'}],warnings:[]});await grading;
+    assert.equal(requests.length,2);assert.equal(pending().url,'/api/explain');
+    const body=JSON.parse(pending().options.body);assert.equal(body.decisions[0].abstained,true);assert.equal(body.decisions[0].level_id,null);assert.equal(body.decisions[0].points,null,'App suggestion must not become a native decision in the explanation');
+    assert.ok(body.decisions.slice(1).every(row=>row.abstained===false&&row.points===otherPoints));
+    assert.equal(test.state.explanations[0].mode,'abstention');
+    const content=get('results-content'),block=content.querySelectorAll('.model-decision-block')[0];
+    assert.equal(block.querySelector('.criterion-score').textContent,`${appPoints}/ 2`);assert.match(block.textContent,/App suggestion · model abstained/);assert.doesNotMatch(block.textContent,/Abstained — no score/);
+    assert.equal(block.children.some(child=>child.className==='provisional-reason'),false,'Native warning is kept in the collapsed details');
+    const diagnostics=block.querySelector('.probabilities');assert.notEqual(diagnostics.open,true);assert.match(diagnostics.textContent,/Native model confidence rule was not met/);
+    assert.equal(content.querySelectorAll('.comparison-score')[0].textContent,`${appPoints} / 2`);assert.match(content.textContent,/Provisional app suggestion/);
+    assert.match(content.querySelectorAll('.comparison-total')[0].textContent,/native model abstained on 1 of 1 criteria/);
+    assert.match(content.querySelector('.result-card-head').textContent,/1 model abstained/,'Suggestion mode retains the criterion native-abstention count');
+    assert.match(content.textContent,/Suggested rubric levels differ on [01] of 1 comparable criterion\./);
+    if(appPoints===otherPoints){assert.match(content.textContent,/Suggested rubric levels agree/);assert.doesNotMatch(content.textContent,/All 4 models agree/);}
+    else {assert.match(content.textContent,/Suggested rubric levels differ among 4 available models/);assert.doesNotMatch(content.textContent,/Disagreement among 4 available models/);}
+    const instructor=content.querySelectorAll('input')[0];instructor.value='0.5';instructor.listeners.get('input')();
+    respond(pending(),{status:'ok',mode:'abstention',verdict:'best_fit',criterion_id:'c',model:'qwen38-27b:q4_k_m',best_fit_level:{level_id:'competent',label:'Competent',points:1},explanation:'An independent advisory interpretation.',evidence:[],advisory_only:true});await tick();
+    assert.equal(get('final-total').textContent,'0.5');
+    const exported=test.exportResult();assert.deepEqual(JSON.parse(JSON.stringify(exported.results)),original,'Advisory review preserves app and model scores');
+    const rows=test.resultCsvRows(exported),headers=rows[0];assert.equal(rows[1][headers.indexOf('Model A status')],'provisional_after_abstention');assert.equal(rows[1][headers.indexOf('Model A score')],appPoints);assert.equal(rows[2][headers.indexOf('Model A status')],'provisional_after_abstention');assert.equal(rows[2][headers.indexOf('Model A score')],appPoints);assert.equal(rows[1][headers.indexOf('Model B score')],otherPoints);assert.equal(rows[1][headers.indexOf('Explanation mode')],'abstention');
+  }
+
+  // Mixed native ratings and app suggestions retain totals and distinguish
+  // suggestion comparisons without labeling ordinary native ratings as abstentions.
+  for(const appSuggestion of [true,false]) {
+    const {test,get,result}=setup();
+    test.state.rubric.criteria.push({...test.state.rubric.criteria[0],id:'second',name:'Second criterion'});
+    const first={...result.criteria[0],status:appSuggestion?'provisional':'suggested',model_abstained:appSuggestion,suggestion_source:appSuggestion?'probability_preference':undefined,points:9,level_id:'yes',level_label:'Demonstrated',needs_review:appSuggestion};
+    const second={...result.criteria[0],id:'second',name:'Second criterion',status:'suggested',points:9,level_id:'yes',level_label:'Demonstrated',needs_review:false};
+    const firstResult={...result,rubric:test.state.rubric,max_points:18,total:18,status:appSuggestion?'provisional':'suggested',criteria:[first,second]};
+    const secondResult={...firstResult,total:9,criteria:[{...first,status:'suggested',model_abstained:false,suggestion_source:undefined,points:0,level_id:'no',level_label:'Not demonstrated',needs_review:false},second]};
+    const entries=[{label:'First model',ok:true,result:firstResult},{label:'Second model',ok:true,result:secondResult}];
+    const before=JSON.stringify(entries);
+    test.state.result=firstResult;test.state.comparison={results:entries,comparison:[{id:'c',disagrees:true},{id:'second',disagrees:false}]};test.renderResults();
+    const content=get('results-content'),totals=content.querySelectorAll('.comparison-total'),cards=content.querySelectorAll('.result-card');
+    assert.equal(totals[0].querySelector('.comparison-score').textContent,'18 / 18');
+    assert.equal(totals[1].querySelector('.comparison-score').textContent,'9 / 18');
+    assert.match(cards[1].textContent,/All 2 models agree/,'Unrelated native-only criterion uses native comparison language');
+    if(appSuggestion) {
+      assert.match(totals[0].textContent,/native model abstained on 1 of 2 criteria/);
+      assert.match(totals[0].textContent,/total includes provisional app suggestions/);
+      assert.match(cards[0].textContent,/Suggested rubric levels differ among 2 available models/);
+      assert.match(content.textContent,/Suggested rubric levels differ on 1 of 2 comparable criteria\./);
+      assert.match(content.textContent,/Provisional app suggestions after abstention are included/);
+    } else {
+      assert.doesNotMatch(totals[0].textContent,/abstained|Provisional app/);
+      assert.match(cards[0].textContent,/Disagreement among 2 available models/);
+      assert.match(content.textContent,/Rubric levels differ on 1 of 2 comparable criteria\./);
+      assert.doesNotMatch(content.textContent,/Provisional app suggestions after abstention are included/);
+    }
+    assert.equal(JSON.stringify(entries),before,'Comparison language never changes original scores');
+  }
+
+  // Different rubric levels can carry equal points. Comparison language must
+  // describe the level disagreement, including app suggestions after abstention.
+  for(const appSuggestion of [true,false]) {
+    const {test,get,result}=setup();
+    test.state.rubric.criteria[0].levels.push({id:'alternative',label:'Alternative achievement',points:9,description:'A different achievement at the same point value.'});
+    const first={...result.criteria[0],status:appSuggestion?'provisional':'suggested',model_abstained:appSuggestion,suggestion_source:appSuggestion?'probability_preference':undefined,points:9,level_id:'yes',level_label:'Demonstrated',needs_review:appSuggestion};
+    const other={...first,status:'suggested',model_abstained:false,suggestion_source:undefined,level_id:'alternative',level_label:'Alternative achievement',needs_review:false};
+    const entries=[first,other].map((row,index)=>({label:'Model '+index,ok:true,result:{...result,status:row.status,criteria:[row]}}));
+    const before=JSON.stringify(entries);test.state.result=entries[0].result;
+    test.state.comparison={results:entries,comparison:[{id:'c',disagrees:true}]};test.renderResults();
+    const content=get('results-content'),head=content.querySelector('.result-card-head');
+    assert.deepEqual(content.querySelectorAll('.comparison-score').map(score=>score.textContent),['9 / 9','9 / 9']);
+    assert.match(content.textContent,/rubric levels differ on 1 of 1 comparable criterion\./i);
+    assert.doesNotMatch(head.textContent,/scores differ|scores agree|levels agree/);
+    if(appSuggestion){assert.match(head.textContent,/Suggested rubric levels differ among 2 available models/);assert.match(head.textContent,/1 model abstained/);}
+    else assert.match(head.textContent,/Disagreement among 2 available models/);
+    assert.equal(JSON.stringify(entries),before,'Equal-point level disagreements leave scores unchanged');
+  }
+
   // Visual recognition is review-only until an explicit, checked append action.
   {
     const {test,get,result,pending,requests}=setup();test.bindEvents();

@@ -179,6 +179,74 @@ def test_incomplete_or_invalid_model_distributions_are_never_graded(response):
         normalize_answers(response, {"criterion": {"0": "original-low", "1": "original-high"}})
 
 
+@pytest.mark.parametrize("route,model_review", [("auto", False), ("review", True)])
+def test_native_review_route_survives_probability_mapping(route, model_review):
+    response = {"answers": {"criterion": {
+        "probabilities": {"0": 0.3, "1": 0.7}, "route": route,
+        "route_reason": "Untrusted provider prose must not be shown.",
+    }}}
+    normalized = normalize_answers(response, {"criterion": {"0": "low", "1": "high"}})
+    assert normalized == {"answers": {"criterion": {
+        "probabilities": {"low": 0.3, "high": 0.7}, "model_review": model_review,
+    }}}
+
+
+def test_native_abstention_survives_mapping_without_assigning_a_level():
+    response = {"answers": {"criterion": {
+        "probabilities": {"0": .4, "1": .6}, "abstain": True, "choice": None,
+    }}}
+    assert normalize_answers(response, {"criterion": {"0": "low", "1": "high"}}) == {
+        "answers": {"criterion": {"probabilities": {"low": .4, "high": .6}, "model_abstained": True}}}
+    response["answers"]["criterion"]["abstain"] = False
+    assert normalize_answers(response, {"criterion": {"0": "low", "1": "high"}}) == {
+        "answers": {"criterion": {"probabilities": {"low": .4, "high": .6}}}}
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1, "true", [], {}])
+def test_invalid_abstention_flag_is_rejected(flag):
+    response = {"answers": {"criterion": {"probabilities": {"0": .4, "1": .6}, "abstain": flag}}}
+    with pytest.raises(ValueError, match="invalid abstention metadata"):
+        normalize_answers(response, {"criterion": {"0": "low", "1": "high"}})
+
+
+@pytest.mark.parametrize("mode", ["suggest", "strict_review"])
+def test_valid_abstention_does_not_stop_remaining_criteria(monkeypatch, mode):
+    request = make_request()
+    request.settings.scoring_mode = mode
+    seen = []
+    def predict(settings, state, questions):
+        key, question = next(iter(questions.items()))
+        seen.append(key)
+        keys = ([str(i) for i in range(len(question["criteria"]))]
+                if question["type"] == "score" else list(question["criteria"]))
+        return {"answers": {key: {"probabilities": {token: float(i == 0) for i, token in enumerate(keys)},
+                                   "abstain": key == "binary-Z"}}}
+    monkeypatch.setattr(providers, "predict", predict)
+    normalized = predict_rubric(request)
+    assert seen == [criterion.id for criterion in request.rubric.criteria]
+    assert normalized["answers"]["binary-Z"]["model_abstained"] is True
+    assert all("model_abstained" not in answer for key, answer in normalized["answers"].items() if key != "binary-Z")
+    graded = score_response(request, normalized)
+    assert graded["criteria"][0]["model_abstained"] is True
+    if mode == "strict_review":
+        assert graded["criteria"][0]["status"] == "abstained"
+        assert [row["points"] for row in graded["criteria"]] == [None, .5, 4.5, 1.0]
+        assert graded["total"] is None
+        assert graded["suggested_subtotal"] == 6
+    else:
+        assert graded["criteria"][0]["status"] == "provisional"
+        assert graded["criteria"][0]["suggestion_source"] == "probability_preference"
+        assert [row["points"] for row in graded["criteria"]] == [2.25, .5, 4.5, 1.0]
+        assert graded["total"] == graded["suggested_subtotal"] == 8.25
+
+
+@pytest.mark.parametrize("route", [None, True, 1, "unknown", [], {}])
+def test_invalid_native_review_route_is_rejected(route):
+    response = {"answers": {"criterion": {"probabilities": {"0": 0.3, "1": 0.7}, "route": route}}}
+    with pytest.raises(ValueError, match="invalid review metadata"):
+        normalize_answers(response, {"criterion": {"0": "low", "1": "high"}})
+
+
 def test_later_preflight_rejection_aborts_without_retrying_or_shortening_input(monkeypatch):
     request = make_request()
     seen = []

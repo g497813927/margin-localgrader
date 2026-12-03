@@ -46,8 +46,9 @@ def issue_request(monkeypatch, *, data=None, selections=None):
         if choice == "failure":
             raise RuntimeError("Local runtime unavailable.")
         return {"answers": {criterion.id: {"probabilities": {
-            level.id: 1 / len(criterion.levels) if choice == "withheld" else float(level.id == choice)
-            for level in criterion.levels}} for criterion in request.rubric.criteria}}
+            level.id: 1 / len(criterion.levels) if choice == "withheld" else float(level.id == ("some" if choice == "abstained" else choice))
+            for level in criterion.levels}, **({"model_abstained": True} if choice == "abstained" else {})}
+            for criterion in request.rubric.criteria}}
     monkeypatch.setattr(app_module, "predict_rubric", predict)
     response = client.post("/api/compare", json=data)
     assert response.status_code == 200
@@ -57,7 +58,9 @@ def issue_request(monkeypatch, *, data=None, selections=None):
         row = next((row for row in entry.get("result", {}).get("criteria", []) if row["id"] == "summary"), {})
         records.append({"provider": settings["provider"], "model": settings["model"],
                         "endpoint": settings["endpoint"] if settings["provider"] == "systemone" else None,
-                        "ok": entry["ok"], "level_id": row.get("level_id"), "points": row.get("points")})
+                        "ok": entry["ok"], "level_id": None if row.get("model_abstained") else row.get("level_id"),
+                        "points": None if row.get("model_abstained") else row.get("points"),
+                        **({"abstained": True} if row.get("model_abstained") else {})})
     body = {key: deepcopy(data[key]) for key in ("rubric", "text", "assignment_details", "grading_guidance")}
     body.update(criterion_id="summary", decisions=records,
                 comparison_receipt=comparison["comparison"][0]["comparison_receipt"])
@@ -548,3 +551,71 @@ def test_transport_responses_bounded_sanitized_and_redirects_rejected(response):
         with pytest.raises(explanations.Unavailable) as caught:
             explanations._json_request(transport, "GET", "/api/version", limit=32000)
     assert "PRIVATE_" not in str(caught.value)
+
+
+@pytest.mark.parametrize('other_choices', [['some'] * 3, ['full'] * 3, ['abstained'] * 3])
+@pytest.mark.parametrize('scoring_mode', ['suggest', 'strict_review'])
+def test_native_abstention_gets_independent_explanation_without_assigning_scores(monkeypatch, other_choices, scoring_mode):
+    data = comparison_payload()
+    for model in data['models']:
+        model['scoring_mode'] = scoring_mode
+    body, comparison = issue_request(monkeypatch, data=data, selections=['abstained', *other_choices])
+    assert body['comparison_receipt']
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, content={
+        'best_fit_level_id': 'some', 'explanation': 'The excerpt names an availability problem.',
+        'evidence': ['A flood disrupts availability.']})
+    result = client.post('/api/explain', json=body).json()
+    assert result['status'] == 'ok' and result['mode'] == 'abstention'
+    assert result['advisory_only'] is True
+    assert result['best_fit_level'] == {'level_id': 'some', 'label': 'Partial', 'points': 3.0}
+    assert comparison == before
+    row = comparison['results'][0]['result']['criteria'][0]
+    assert row['model_abstained'] is True
+    if scoring_mode == 'suggest':
+        assert row['status'] == 'provisional' and row['points'] == 3 and row['level_id'] == 'some'
+        assert row['suggestion_source'] == 'probability_preference'
+        assert comparison['results'][0]['result']['total'] == 6
+    else:
+        assert row['status'] == 'abstained' and row['points'] is None and row['level_id'] is None
+        assert comparison['results'][0]['result']['total'] is None
+    messages = seen[-1][1]['messages']
+    assert 'not a zero' in messages[0]['content']
+    assert 'Never fill or overwrite a score' in messages[0]['content']
+    context = json.loads(messages[1]['content'])
+    assert context['original_model_decisions'] == body['decisions']
+    assert 'agreed_decision' not in context
+
+
+@pytest.mark.parametrize('mutation', ['invent_rating', 'invent_abstention', 'omit_model', 'alter_source'])
+def test_abstention_explanation_receipt_authenticates_all_original_states(monkeypatch, mutation):
+    body, _ = issue_request(monkeypatch, selections=['abstained', 'some', 'some', 'some'])
+    assert body['comparison_receipt']
+    if mutation == 'invent_rating':
+        body['decisions'][0].update(abstained=False, level_id='some', points=3)
+    elif mutation == 'invent_abstention':
+        body['decisions'][1].update(abstained=True, level_id=None, points=None)
+    elif mutation == 'omit_model':
+        body['decisions'].pop()
+    else:
+        body['text'] += ' Altered evidence.'
+    monkeypatch.setattr(explanations, '_generate', lambda *a, **kw: pytest.fail('Unauthenticated explanation'))
+    assert client.post('/api/explain', json=body).json()['status'] == 'ineligible'
+
+
+@pytest.mark.parametrize('other_choice', ['failure', 'withheld'])
+def test_abstention_does_not_turn_failed_or_strictly_withheld_ratings_into_completed_decisions(monkeypatch, other_choice):
+    data = comparison_payload()
+    for model in data['models']:
+        model['scoring_mode'] = 'strict_review'
+    body, _ = issue_request(monkeypatch, data=data, selections=['abstained', other_choice, 'some', 'some'])
+    assert body['comparison_receipt'] is None
+
+
+def test_abstained_state_must_be_a_boolean_and_cannot_include_assigned_points(monkeypatch):
+    body, _ = issue_request(monkeypatch, selections=['abstained', 'some', 'some', 'some'])
+    invalid = deepcopy(body)
+    invalid['decisions'][0]['abstained'] = 'true'
+    assert client.post('/api/explain', json=invalid).status_code == 422
+    body['decisions'][0].update(level_id='some', points=3)
+    assert client.post('/api/explain', json=body).json()['status'] == 'ineligible'

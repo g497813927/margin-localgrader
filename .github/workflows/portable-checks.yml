@@ -50,6 +50,14 @@ jobs:
           tests/test_apple_fm.py
           tests/test_explanations.py
           tests/test_workspace.py
+          tests/test_dynamic_model_workspace.py
+          tests/test_runtime_manager.py
+          tests/test_harness.py
+          tests/test_compare.py
+          tests/test_scoring.py
+          tests/test_provider_context_errors.py
+          tests/test_vega.py
+          tests/test_vega_setup.py
           tests/test_autograde.py
           tests/test_autograde_api.py
           tests/test_code_grading.py
@@ -94,6 +102,6 @@ jobs:
                           '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)
           PY
       - name: Install optional decision runtime and test dependencies
-        run: python -m pip install -r requirements-dev.txt -r requirements-laya.txt
+        run: python -m pip install -r requirements-dev.txt -r requirements-vega.txt
       - name: Test local runtime contracts with synthetic inputs
-        run: python -m pytest -q tests/test_providers.py tests/test_d3_server.py tests/test_d3_portability.py
+        run: python -m pytest -q tests/test_providers.py tests/test_d3_server.py tests/test_d3_portability.py tests/test_vega_contract.py
