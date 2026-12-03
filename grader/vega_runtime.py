@@ -2,6 +2,8 @@
 from importlib.metadata import version
 import hashlib
 import math
+import os
+import stat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,19 +58,59 @@ def setup_file_label(path):
     return name if release_name in MODEL_FILES or release_name in READER_FILES else "The pinned setup file"
 
 
+def _single_regular_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not (getattr(info, "st_file_attributes", 0)
+                     & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)))
+
+
+def _verify_entry_identity(path, reference, label):
+    current = path.lstat()
+    if not _single_regular_file(current) or not os.path.samestat(current, reference):
+        raise ValueError(f"{label} changed during verification; check the local file and rerun setup.")
+
+
 def verify_file(path, expected):
+    """Hash one held regular-file handle; reject linked or replaced file entries."""
+    path = Path(path)
     size, digest = expected
     label = setup_file_label(path)
     recovery = "Move the corrupt target or .part file aside, then rerun python scripts/setup_vega.py."
+    descriptor = None
     try:
-        if not path.is_file() or path.stat().st_size != size:
-            raise ValueError(f"{label} is missing or incomplete. {recovery}")
-        hasher = hashlib.sha256()
-        with path.open("rb") as stream:
+        initial = path.lstat()
+        if not _single_regular_file(initial):
+            raise ValueError(f"{label} must be a regular file without symbolic links, hard links, or reparse points. {recovery}")
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = None  # The stream owns and closes the verified handle.
+            opened = os.fstat(stream.fileno())
+            if not _single_regular_file(opened) or not os.path.samestat(initial, opened):
+                raise ValueError(f"{label} changed while opening; check the local file and rerun setup.")
+            _verify_entry_identity(path, opened, label)
+            if opened.st_size != size:
+                raise ValueError(f"{label} is missing or incomplete. {recovery}")
+            hasher = hashlib.sha256()
             for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
                 hasher.update(chunk)
+            finished = os.fstat(stream.fileno())
+            _verify_entry_identity(path, opened, label)
+            if (not _single_regular_file(finished) or finished.st_size != size
+                    or finished.st_mtime_ns != opened.st_mtime_ns
+                    or finished.st_ctime_ns != opened.st_ctime_ns):
+                raise ValueError(f"{label} changed during verification; check the local file and rerun setup.")
+    except FileNotFoundError:
+        raise ValueError(f"{label} is missing or incomplete. {recovery}") from None
     except OSError:
         raise ValueError(f"{label} could not be read. Check local file access, then rerun python scripts/setup_vega.py.") from None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
     if hasher.hexdigest() != digest:
         raise ChecksumMismatch(f"{label} checksum mismatch. {recovery}")
 

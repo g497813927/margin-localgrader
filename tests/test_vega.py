@@ -1,5 +1,9 @@
 """Local Vega contract tests without model weights or optional dependencies."""
 import copy
+import hashlib
+import os
+from pathlib import Path
+import stat
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -319,3 +323,212 @@ def test_explicit_unavailable_device_does_not_silently_fall_back(monkeypatch, de
 def test_explicit_cpu_resolution_needs_no_optional_dependency(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
     assert runtime.resolve_device("cpu") == "cpu"
+
+
+@pytest.fixture
+def pinned_bundle(tmp_path, monkeypatch):
+    """Tiny local-only release; no real weights are opened or downloaded."""
+    payload = b"synthetic pinned weights"
+    expected = (len(payload), hashlib.sha256(payload).hexdigest())
+    model = tmp_path / "model"
+    reader = tmp_path / "Qwen3.5-0.8B"
+    model.mkdir()
+    reader.mkdir()
+    (model / "engine.safetensors").write_bytes(payload)
+    (reader / "config.json").write_bytes(payload)
+    monkeypatch.setattr(runtime, "MODEL_FILES", {"engine.safetensors": expected})
+    monkeypatch.setattr(runtime, "READER_FILES", {"config.json": expected})
+    return model, reader, payload, expected
+
+
+def symlink_or_skip(link, target, *, directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except (OSError, NotImplementedError):
+        pytest.skip("Creating symbolic links is unavailable on this platform.")
+
+
+def test_runtime_verifies_regular_files_through_read_only_handles(pinned_bundle, monkeypatch):
+    model, reader, payload, _ = pinned_bundle
+    opened_flags = []
+    original_open = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        opened_flags.append(flags)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.os, "open", checked_open)
+    assert runtime.verify_local_files(model, reader) == (model, reader)
+    assert len(opened_flags) == 2
+    assert all(not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+               for flags in opened_flags)
+    assert (model / "engine.safetensors").read_bytes() == payload
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling_symlink", "hardlink", "directory", "fifo"])
+def test_runtime_rejects_linked_and_nonregular_entries_before_open(pinned_bundle, monkeypatch, kind):
+    model, _, payload, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    outside = model.parent / "outside"
+    outside.write_bytes(payload)
+    path.unlink()
+    if kind == "symlink":
+        symlink_or_skip(path, outside)
+    elif kind == "dangling_symlink":
+        symlink_or_skip(path, model.parent / "missing")
+    elif kind == "hardlink":
+        try:
+            os.link(outside, path)
+        except (OSError, NotImplementedError):
+            pytest.skip("Creating hard links is unavailable on this platform.")
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs are unavailable on this platform.")
+        os.mkfifo(path)
+    open_spy = Mock(side_effect=AssertionError("Unsafe file entry must not be opened."))
+    monkeypatch.setattr(runtime.os, "open", open_spy)
+    with pytest.raises(ValueError, match="regular file without"):
+        runtime.verify_file(path, expected)
+    open_spy.assert_not_called()
+    assert outside.read_bytes() == payload
+
+
+@pytest.mark.parametrize("boundary", ["path", "handle"])
+def test_runtime_rejects_windows_reparse_attributes(pinned_bundle, monkeypatch, boundary):
+    model, _, _, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    original_lstat, original_fstat = Path.lstat, os.fstat
+
+    def reparse_stat(info):
+        values = {name: getattr(info, name) for name in
+                  ("st_mode", "st_nlink", "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        return SimpleNamespace(**values, st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+    if boundary == "path":
+        def reparse_lstat(candidate, *args, **kwargs):
+            info = original_lstat(candidate, *args, **kwargs)
+            return reparse_stat(info) if candidate == path else info
+        monkeypatch.setattr(Path, "lstat", reparse_lstat)
+    else:
+        monkeypatch.setattr(runtime.os, "fstat", lambda fd: reparse_stat(original_fstat(fd)))
+    with pytest.raises(ValueError, match="regular file without|changed while opening"):
+        runtime.verify_file(path, expected)
+
+
+@pytest.mark.parametrize("use_nofollow", [True, False])
+def test_runtime_rejects_symlink_swapped_in_during_open(pinned_bundle, monkeypatch, use_nofollow):
+    model, _, payload, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    outside = model.parent / "outside"
+    outside.write_bytes(payload)
+    original_open = os.open
+    if not use_nofollow:
+        monkeypatch.delattr(runtime.os, "O_NOFOLLOW", raising=False)
+
+    def swap_then_open(candidate, flags, *args, **kwargs):
+        if Path(candidate) == path:
+            path.rename(model / "original")
+            symlink_or_skip(path, outside)
+        return original_open(candidate, flags, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.os, "open", swap_then_open)
+    monkeypatch.setattr(runtime.hashlib, "sha256", Mock(side_effect=AssertionError("Swapped file must not be hashed.")))
+    with pytest.raises(ValueError, match="changed while opening|changed during verification|could not be read"):
+        runtime.verify_file(path, expected)
+    assert outside.read_bytes() == payload
+
+
+def test_runtime_rejects_regular_file_replacement_during_open(pinned_bundle, monkeypatch):
+    model, _, payload, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    original_open = os.open
+
+    def swap_then_open(candidate, flags, *args, **kwargs):
+        if Path(candidate) == path:
+            path.rename(model / "original")
+            path.write_bytes(payload)
+        return original_open(candidate, flags, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.os, "open", swap_then_open)
+    with pytest.raises(ValueError, match="changed while opening"):
+        runtime.verify_file(path, expected)
+
+
+def test_runtime_hashes_held_file_and_rejects_path_swap_during_read(pinned_bundle, monkeypatch):
+    model, _, payload, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    outside = model.parent / "outside"
+    outside.write_bytes(b"outside file remains untouched")
+    original_hasher = hashlib.sha256
+    hashed_chunks = []
+
+    class SwappingHasher:
+        def __init__(self):
+            self.hasher = original_hasher()
+
+        def update(self, chunk):
+            hashed_chunks.append(chunk)
+            self.hasher.update(chunk)
+            try:
+                path.rename(model / "original")
+            except PermissionError:
+                pytest.skip("This platform prevents renaming an open file.")
+            symlink_or_skip(path, outside)
+
+        def hexdigest(self):
+            return self.hasher.hexdigest()
+
+    monkeypatch.setattr(runtime.hashlib, "sha256", SwappingHasher)
+    with pytest.raises(ValueError, match="changed during verification"):
+        runtime.verify_file(path, expected)
+    assert b"".join(hashed_chunks) == payload
+    assert outside.read_bytes() == b"outside file remains untouched"
+
+
+def test_runtime_rejects_file_changed_during_hash(pinned_bundle, monkeypatch):
+    model, _, _, expected = pinned_bundle
+    path = model / "engine.safetensors"
+    original_hasher = hashlib.sha256
+
+    class ModifyingHasher:
+        def __init__(self):
+            self.hasher = original_hasher()
+            self.modified = False
+
+        def update(self, chunk):
+            self.hasher.update(chunk)
+            if not self.modified:
+                self.modified = True
+                with path.open("ab") as output:
+                    output.write(b"changed")
+
+        def hexdigest(self):
+            return self.hasher.hexdigest()
+
+    monkeypatch.setattr(runtime.hashlib, "sha256", ModifyingHasher)
+    with pytest.raises(ValueError, match="changed during verification"):
+        runtime.verify_file(path, expected)
+
+
+def test_runtime_allows_explicitly_selected_symlinked_roots(pinned_bundle):
+    model, reader, _, _ = pinned_bundle
+    model_alias, reader_alias = model.parent / "model-alias", model.parent / "reader-alias"
+    symlink_or_skip(model_alias, model, directory=True)
+    symlink_or_skip(reader_alias, reader, directory=True)
+    assert runtime.verify_local_files(model_alias, reader_alias) == (model, reader)
+
+
+def test_runtime_rejects_linked_weights_before_importing_models(pinned_bundle, monkeypatch):
+    model, reader, payload, _ = pinned_bundle
+    path = model / "engine.safetensors"
+    outside = model.parent / "outside"
+    outside.write_bytes(payload)
+    path.unlink()
+    symlink_or_skip(path, outside)
+    versions = Mock(side_effect=AssertionError("Do not import model packages for unsafe files."))
+    monkeypatch.setattr(runtime, "verify_runtime_versions", versions)
+    with pytest.raises(ValueError, match="regular file without"):
+        runtime.load_runtime(model, reader, "cpu", runtime.DEFAULT_CONTEXT)
+    versions.assert_not_called()

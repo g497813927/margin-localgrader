@@ -127,7 +127,7 @@ def test_arbitrary_filename_and_read_error_are_not_exposed(tmp_path, monkeypatch
     path.write_bytes(b"synthetic weights")
     def unreadable(*_a, **_k):
         raise OSError("PRIVATE_OS_ERROR")
-    monkeypatch.setattr(type(path), "open", unreadable)
+    monkeypatch.setattr(vega_runtime.os, "open", unreadable)
     with pytest.raises(ValueError) as error:
         vega_runtime.verify_file(path, next(iter(manifest().values())))
     assert "PRIVATE" not in str(error.value)
@@ -403,3 +403,130 @@ def test_unsafe_file_open_error_is_sanitized(tmp_path, monkeypatch):
             pytest.fail("Unsafe open must fail before yielding a handle")
     assert "PRIVATE" not in str(error.value) and str(tmp_path) not in str(error.value)
     assert "engine.safetensors.part" in str(error.value)
+
+
+def test_destination_created_at_atomic_publication_is_not_overwritten(tmp_path, monkeypatch):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    link = os.link
+    def race(source, destination, **kwargs):
+        if Path(destination) == target:
+            target.write_bytes(b"KEEP CONCURRENT DESTINATION")
+        return link(source, destination, **kwargs)
+    monkeypatch.setattr(setup_vega.os, "link", race)
+    with pytest.raises(ValueError, match="appeared during setup"):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert target.read_bytes() == b"KEEP CONCURRENT DESTINATION"
+    assert partial.read_bytes() == b"synthetic weights"
+    assert partial.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+def test_source_replaced_before_staging_is_never_published(tmp_path, monkeypatch):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    link = os.link
+    def race(source, destination, **kwargs):
+        if Path(source) == partial:
+            partial.rename(tmp_path / "original")
+            partial.write_bytes(b"KEEP REPLACEMENT")
+        return link(source, destination, **kwargs)
+    monkeypatch.setattr(setup_vega.os, "link", race)
+    with pytest.raises(ValueError, match="changed during setup"):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert not target.exists()
+    assert partial.read_bytes() == b"KEEP REPLACEMENT"
+    assert (tmp_path / "original").read_bytes() == b"synthetic weights"
+    assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+def test_source_replaced_after_staging_is_not_deleted_and_publication_rolls_back(tmp_path, monkeypatch):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    link = os.link
+    def race(source, destination, **kwargs):
+        result = link(source, destination, **kwargs)
+        if Path(destination) == target:
+            partial.rename(tmp_path / "original")
+            partial.write_bytes(b"KEEP REPLACEMENT")
+        return result
+    monkeypatch.setattr(setup_vega.os, "link", race)
+    with pytest.raises(ValueError):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert not target.exists()
+    assert partial.read_bytes() == b"KEEP REPLACEMENT"
+    assert (tmp_path / "original").read_bytes() == b"synthetic weights"
+    assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+def test_destination_replaced_after_publication_is_never_removed_by_rollback(tmp_path, monkeypatch):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    link = os.link
+    def race(source, destination, **kwargs):
+        result = link(source, destination, **kwargs)
+        if Path(destination) == target:
+            target.unlink()
+            target.write_bytes(b"KEEP NEW DESTINATION")
+        return result
+    monkeypatch.setattr(setup_vega.os, "link", race)
+    with pytest.raises(ValueError):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+    assert target.read_bytes() == b"KEEP NEW DESTINATION"
+    assert partial.read_bytes() == b"synthetic weights"
+    assert partial.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+@pytest.mark.parametrize("step", ["stage", "publish"])
+def test_unsupported_hardlink_preserves_partial_and_sanitizes_failure(tmp_path, monkeypatch, step):
+    import os
+    partial, target = tmp_path / "engine.safetensors.part", tmp_path / "engine.safetensors"
+    partial.write_bytes(b"synthetic weights")
+    link = os.link
+    def fail(source, destination, **kwargs):
+        if (Path(destination) == target) == (step == "publish"):
+            raise OSError("PRIVATE FILESYSTEM PATH")
+        return link(source, destination, **kwargs)
+    monkeypatch.setattr(setup_vega.os, "link", fail)
+    with pytest.raises(ValueError) as error:
+        setup_vega.install_files(tmp_path, "repo", "revision", {"engine.safetensors": next(iter(manifest().values()))}, offline=True)
+    assert "hard-link support" in str(error.value)
+    assert "PRIVATE" not in str(error.value) and str(tmp_path) not in str(error.value)
+    assert partial.read_bytes() == b"synthetic weights"
+    assert partial.stat().st_nlink == 1
+    assert not target.exists()
+    assert not list(tmp_path.glob(".vega-promote-*"))
+
+
+@pytest.mark.parametrize("concurrent_destination", [False, True])
+def test_hardlink_without_follow_symlinks_keyword_is_atomic(tmp_path, monkeypatch, concurrent_destination):
+    import os
+    partial, target = tmp_path / "weights.bin.part", tmp_path / "weights.bin"
+    partial.write_bytes(b"synthetic weights")
+    native_link = os.link
+    calls = []
+    # Match a platform whose os.link rejects follow_symlinks as a keyword.
+    def platform_link(source, destination):
+        calls.append((Path(source), Path(destination)))
+        if concurrent_destination and Path(destination) == target:
+            target.write_bytes(b"KEEP CONCURRENT DESTINATION")
+        return native_link(source, destination)
+    monkeypatch.setattr(setup_vega, "LINK_SUPPORTS_NOFOLLOW", False)
+    monkeypatch.setattr(setup_vega.os, "link", platform_link)
+    if concurrent_destination:
+        with pytest.raises(ValueError, match="appeared during setup"):
+            setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+        assert partial.read_bytes() == b"synthetic weights"
+        assert target.read_bytes() == b"KEEP CONCURRENT DESTINATION"
+    else:
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=True)
+        assert not partial.exists()
+        assert target.read_bytes() == b"synthetic weights"
+        assert target.stat().st_nlink == 1
+    assert len(calls) == 2
+    assert not list(tmp_path.glob(".vega-promote-*"))

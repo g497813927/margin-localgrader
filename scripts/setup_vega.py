@@ -17,6 +17,9 @@ from grader.vega_runtime import (ChecksumMismatch, DEFAULT_MODEL_DIR, DEFAULT_RE
                                  READER_FILES, READER_REPOSITORY, READER_REVISION,
                                  REPOSITORY, REVISION, setup_file_label, verify_local_files)
 
+# Capture the platform capability before tests or callers wrap os.link.
+LINK_SUPPORTS_NOFOLLOW = os.link in os.supports_follow_symlinks
+
 
 
 def quarantine_partial(partial):
@@ -39,7 +42,7 @@ def quarantine_partial(partial):
     return quarantine.name
 
 
-def checked_file_stat(path, *, missing_ok=False):
+def checked_file_stat(path, *, missing_ok=False, allowed_links=(1,)):
     """Do not follow file-level links; an explicitly selected root may be linked."""
     try:
         info = path.lstat()
@@ -49,15 +52,15 @@ def checked_file_stat(path, *, missing_ok=False):
         raise ValueError(f"{setup_file_label(path)} is missing; rerun setup.") from None
     except OSError:
         raise ValueError(f"{setup_file_label(path)} could not be inspected; check local file access.") from None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink not in allowed_links
             or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
         raise ValueError(f"{setup_file_label(path)} must be a regular file without symbolic or hard links. "
                          "Move the linked or special entry aside before rerunning setup.")
     return info
 
 
-def assert_file_identity(path, info):
-    current = checked_file_stat(path)
+def assert_file_identity(path, info, *, allowed_links=(1,)):
+    current = checked_file_stat(path, allowed_links=allowed_links)
     if not os.path.samestat(current, info):
         raise ValueError(f"{setup_file_label(path)} changed during setup; no replacement will be promoted. "
                          "Check the local entry before rerunning setup.")
@@ -110,6 +113,63 @@ def verify_open_file(stream, path, expected):
         raise ChecksumMismatch(f"{setup_file_label(path)} checksum mismatch. "
                                "Move the corrupt file aside before rerunning setup.")
     return info
+
+
+
+def remove_own_link(path, verified):
+    """Best-effort rollback; never remove an entry replaced by another inode."""
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and os.path.samestat(info, verified):
+            path.unlink()
+    except OSError:
+        pass
+
+
+
+def link_no_clobber(source, target):
+    # Windows can provide atomic hard links without the follow_symlinks keyword.
+    # The staged inode and source entry are still checked before publication.
+    if LINK_SUPPORTS_NOFOLLOW:
+        os.link(source, target, follow_symlinks=False)
+    else:
+        os.link(source, target)
+
+
+def promote_verified_partial(partial, target, verified):
+    """Pin the verified inode before atomic, no-clobber publication."""
+    assert_file_identity(partial, verified)
+    published = False
+    source_removed = False
+    try:
+        # A same-filesystem hard link costs no second copy of the model. The
+        # private staging name prevents a source-name swap from being published
+        # before its identity can be checked. No link operation replaces a name.
+        with tempfile.TemporaryDirectory(prefix=".vega-promote-", dir=partial.parent) as folder:
+            staged = Path(folder) / "verified.part"
+            link_no_clobber(partial, staged)
+            assert_file_identity(staged, verified, allowed_links=(2,))
+            assert_file_identity(partial, verified, allowed_links=(2,))
+            try:
+                link_no_clobber(staged, target)
+            except FileExistsError:
+                raise ValueError(f"{setup_file_label(target)} appeared during setup; "
+                                 "the existing destination and verified partial were retained.") from None
+            published = True
+            assert_file_identity(target, verified, allowed_links=(3,))
+            assert_file_identity(partial, verified, allowed_links=(3,))
+            partial.unlink()
+            source_removed = True
+        assert_file_identity(target, verified)
+    except (OSError, NotImplementedError):
+        if published and not source_removed:
+            remove_own_link(target, verified)
+        raise ValueError(f"{setup_file_label(partial)} could not be safely promoted without replacing an existing file. "
+                         "Check local file access and hard-link support, then rerun setup. No weight copy was made.") from None
+    except ValueError:
+        if published and not source_removed:
+            remove_own_link(target, verified)
+        raise
 
 
 def install_files(directory, repository, revision, manifest, offline=False):
@@ -167,14 +227,7 @@ def install_files(directory, repository, revision, manifest, offline=False):
             raise ValueError(f"{setup_file_label(partial)} checksum mismatch. The corrupt partial was retained "
                              f"in {folder} beside the model files. Rerun python scripts/setup_vega.py "
                              "and approve a fresh download; no replacement was downloaded automatically.") from None
-        assert_file_identity(partial, opened)
-        if checked_file_stat(path, missing_ok=True) is not None:
-            raise ValueError(f"{setup_file_label(path)} appeared during setup; the verified partial was retained.")
-        try:
-            partial.replace(path)
-        except OSError:
-            raise ValueError(f"{setup_file_label(partial)} could not be promoted; check local file access and rerun setup.") from None
-        assert_file_identity(path, opened)
+        promote_verified_partial(partial, path, opened)
 
 
 def download_needed(directory, manifest):
