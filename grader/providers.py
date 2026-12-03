@@ -9,6 +9,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -193,6 +194,40 @@ def _native_predict(settings: dict, state: str, questions: dict) -> dict:
         return result
 
 
+def _systemone_error(status: int, raw: bytes) -> None:
+    """Translate only known error shapes; never expose input-bearing server text."""
+    try:
+        payload = json.loads(raw)
+        error = payload.get("error") if isinstance(payload, dict) else None
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        error = None
+    message = error.get("message") if isinstance(error, dict) else error
+    context_exceeded = message == "Input exceeds the complete-input token limit; nothing was graded."
+    if isinstance(message, str) and re.fullmatch(
+            r"input \(\d{1,10} tokens\) is too large to process\. increase the physical batch size "
+            r"\(current batch size: \d{1,10}\)", message):
+        context_exceeded = True
+    if status in {400, 422, 500} and context_exceeded:
+        raise LocalInputError(
+            "The complete assignment details, rubric, guidance, and submission exceed this local model's token capacity. "
+            "Prepare a shorter assignment reference locally, review it, and grade again, or use a model with a larger context. "
+            "No text was truncated or graded.")
+    if status == 413 and message in (
+            "The serialized grading context exceeds the local state size limit; nothing was graded.",
+            "The serialized grading request exceeds the local byte size limit; nothing was graded."):
+        raise LocalInputError("The complete serialized grading input exceeds the local server size limit. "
+                              "Shorten the assignment, rubric, guidance, or submission. No text was truncated or graded.")
+    if status == 409:
+        raise LocalRuntimeError("The local model is busy. Wait for the current request before grading again.")
+    if status == 422 and message == "Vega allows 256 instruction tokens and 32 tokens per rubric level; shorten the decision question or level wording. Nothing was graded.":
+        raise LocalInputError("Vega allows 256 instruction tokens and 32 tokens per rubric level, including the grading prompt. Shorten the criterion or level wording, or use another model. No text was truncated or graded.")
+    if status == 422 and message == "The local Vega model abstained; no grade was assigned.":
+        raise LocalInputError("The local Vega model abstained on this input. Review this criterion manually; no grade was assigned.")
+    raise LocalRuntimeError(
+        f"The local model endpoint returned HTTP {status}. Check the input size, model context settings, and local runtime. "
+        "No grade was assigned.")
+
+
 def _systemone_predict(settings: dict, state: str, questions: dict) -> dict:
     import httpx
 
@@ -204,13 +239,14 @@ def _systemone_predict(settings: dict, state: str, questions: dict) -> dict:
             with client.stream("POST", endpoint, json=body) as response:
                 if 300 <= response.status_code < 400:
                     raise LocalRuntimeError("The local model endpoint returned a redirect. Redirects are disabled to keep submissions local.")
-                if response.status_code != 200:
-                    raise LocalRuntimeError(f"The local model endpoint returned HTTP {response.status_code}. Check that a local SystemOne server is running.")
                 raw = bytearray()
-                for chunk in response.iter_bytes():
+                limit = 2_000_000 if response.status_code == 200 else 32_000
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > limit:
+                        raise LocalRuntimeError("The local model response exceeded the size limit.")
                     raw.extend(chunk)
-                    if len(raw) > 2_000_000:
-                        raise LocalRuntimeError("The local model response exceeded the 2 MB limit.")
+                if response.status_code != 200:
+                    _systemone_error(response.status_code, raw)
     except httpx.HTTPError as exc:
         raise LocalRuntimeError(f"Could not reach the local SystemOne model ({type(exc).__name__}). Check its local address and server process.") from exc
     try:

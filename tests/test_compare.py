@@ -155,12 +155,46 @@ def test_old_browser_cannot_render_withheld_scores_as_zero(monkeypatch):
     assert "results" not in response.json()
 
 
-def test_updated_browser_accepts_withheld_score_contract(monkeypatch):
-    monkeypatch.setattr(providers, "predict", lambda settings, state, questions: answer(state, questions))
-    response = client.post("/api/compare", json=payload(), headers={
-        "sec-fetch-site": "same-origin", "x-margin-scoring-version": "3"})
+@pytest.mark.parametrize("route", ["grade", "compare"])
+@pytest.mark.parametrize("browser_headers", [
+    {"sec-fetch-site": "same-origin"}, {"origin": "http://testserver"}, {},
+])
+def test_v3_display_is_rejected_before_inference(monkeypatch, route, browser_headers):
+    monkeypatch.setattr(providers, "predict", lambda *_: pytest.fail("Stale display must not run inference"))
+    data = payload()
+    if route == "grade":
+        data["settings"] = data.pop("models")[0]
+    response = client.post(f"/api/{route}", json=data, headers={
+        **browser_headers, "x-margin-scoring-version": "3"})
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "native abstentions" in detail and "provisional app suggestions" in detail
+    assert "new tab" in detail and "unsaved work" in detail
+    assert "No new grade was assigned" in detail
+    assert "results" not in response.json()
+
+
+@pytest.mark.parametrize("route", ["grade", "compare"])
+def test_updated_browser_accepts_abstention_and_app_suggestion_contract(monkeypatch, route):
+    def predict(settings, state, questions):
+        result = answer(state, questions)
+        for row in result["answers"].values():
+            row["abstain"] = True
+        return result
+    monkeypatch.setattr(providers, "predict", predict)
+    data = payload()
+    if route == "grade":
+        data["settings"] = data.pop("models")[0]
+    response = client.post(f"/api/{route}", json=data, headers={
+        "sec-fetch-site": "same-origin", "x-margin-scoring-version": "4"})
     assert response.status_code == 200
-    assert response.json()["results"][0]["ok"] is True
+    result = response.json()
+    if route == "compare":
+        assert result["results"][0]["ok"] is True
+        result = result["results"][0]["result"]
+    assert all(row["status"] == "provisional" and row["model_abstained"]
+               and row["suggestion_source"] == "probability_preference"
+               and row["points"] is not None for row in result["criteria"])
 
 
 def test_blank_rating_descriptors_and_supplied_points_are_preserved(monkeypatch):
