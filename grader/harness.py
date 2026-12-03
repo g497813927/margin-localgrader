@@ -98,6 +98,17 @@ def normalize_answers(response, mappings):
         if not 0.98 <= sum(probs.values()) <= 1.02:
             raise ValueError("The local model probabilities do not sum to one. No grade was assigned.")
         normalized[key] = {"probabilities": {mapping[k]: p for k, p in probs.items()}}
+        if "abstain" in answer:
+            if type(answer["abstain"]) is not bool:
+                raise ValueError("The local model returned invalid abstention metadata. No grade was assigned.")
+            if answer["abstain"]:
+                normalized[key]["model_abstained"] = True
+        if "route" in answer:
+            if answer["route"] not in ("auto", "review"):
+                raise ValueError("The local model returned invalid review metadata. No grade was assigned.")
+            # An explicit native review signal is advisory; it never changes
+            # the distribution, selected level, or existing withholding rules.
+            normalized[key]["model_review"] = answer["route"] == "review"
     return {"answers": normalized}
 
 
@@ -119,7 +130,7 @@ def build_plan(request):
 
 
 def predict_rubric(request):
-    """All-or-nothing model assessment; never retains text between requests."""
+    """Reject invalid inference; preserve valid abstentions without losing other criteria."""
     from . import providers
 
     answers = {}

@@ -41,7 +41,7 @@ jobs:
       - name: Audit application and test dependencies
         run: python -m pip_audit --strict -r requirements-dev.txt
       - name: Audit optional decision model dependencies
-        run: python -m pip_audit --strict -r requirements-laya.txt
+        run: python -m pip_audit --strict -r requirements-vega.txt
       - name: Audit maintenance tooling
         run: python -m pip_audit --strict -r requirements-audit.txt
       - name: Audit optional Python linter
