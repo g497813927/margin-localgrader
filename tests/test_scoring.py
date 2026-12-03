@@ -110,6 +110,30 @@ def test_native_abstention_preserves_other_scores_and_respects_scoring_mode(mode
     assert all("Strict review mode" not in warning for warning in graded["warnings"])
 
 
+@pytest.mark.parametrize("other_answers", [
+    {"evidence": {"probabilities": {"strong": .45, "developing": .45, "missing": .1}}},
+    {"evidence": {"probabilities": {"strong": .4, "developing": .5, "missing": .1}}},
+    {"evidence": {"model_review": True}},
+    {"evidence": {"model_review": True},
+     "clarity": {"probabilities": {"strong": .4, "developing": .5, "missing": .1}}},
+])
+def test_suggest_abstention_warning_keeps_other_review_requests_visible(other_answers):
+    prediction = response()
+    for key, changes in other_answers.items():
+        prediction["answers"][key].update(changes)
+    baseline = score_response(request(), prediction)
+    prediction["answers"]["understanding"]["model_abstained"] = True
+    result = score_response(request(), prediction)
+    count = len(other_answers)
+    assert any(f"{count} other criterion suggestion" in warning
+               and "points are provisional" in warning for warning in result["warnings"])
+    assert any("model abstained on 1 criteria" in warning for warning in result["warnings"])
+    assert result["uncertain_criteria"] == count + 1
+    assert result["total"] == baseline["total"]
+    assert result["criteria"][1:] == baseline["criteria"][1:]
+    assert result["review_required_criteria"] == 0
+
+
 def test_false_native_abstention_preserves_existing_report():
     req = request()
     baseline = score_response(req, response())

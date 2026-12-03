@@ -16,10 +16,41 @@ sys.path.insert(0, str(ROOT))
 from grader.vega_runtime import (DEFAULT_CONTEXT, DEFAULT_MODEL_DIR, DEFAULT_READER_DIR,
                                  MAX_CONTEXT, MODEL_NAME, READER_REVISION, REVISION,
                                  ContextExceeded, QuestionTooLong,
-                                 infer_complete, load_runtime, validate_context)
+                                 infer_complete, load_runtime, resolve_device, validate_context)
 
-MAX_BODY_BYTES = 1_000_000
-MAX_STATE_CHARS = 200_000
+def _field_limit(model, field):
+    return next(item.max_length for item in model.model_fields[field].metadata
+                if getattr(item, "max_length", None) is not None)
+
+
+def _request_limits():
+    # The grading harness sends one criterion at a time. State is itself JSON,
+    # so control characters can expand sixfold before the outer request is
+    # encoded. Astral Unicode can occupy 12 bytes in an ASCII JSON transport;
+    # double-escaped control characters occupy at most 7 bytes per source char.
+    from grader.code_review import CODE_REVIEW_GUIDANCE
+    from grader.schemas import Criterion, GradeRequest, Level, Rubric
+    levels = _field_limit(Criterion, "levels")
+    level_text = sum(_field_limit(Level, field) for field in ("id", "label", "description"))
+    criterion_text = sum(_field_limit(Criterion, field) for field in ("id", "name", "description"))
+    context_text = sum(_field_limit(GradeRequest, field) for field in ("text", "assignment_details", "grading_guidance"))
+    context_text += sum(_field_limit(Rubric, field) for field in ("title", "instructions"))
+    context_text += len(CODE_REVIEW_GUIDANCE)
+    # This also bounds the two-level reference form, whose scale lives in state.
+    state_text = context_text + criterion_text + levels * level_text
+    question_text = criterion_text + levels * level_text
+    # Keys, delimiters, numeric points, aliases, and fixed harness instructions.
+    envelope = 16_384
+    return 6 * state_text + envelope, 12 * (state_text + question_text) + 2 * envelope
+
+
+MAX_STATE_CHARS, MAX_BODY_BYTES = _request_limits()
+STATE_SIZE_ERROR = "The serialized grading context exceeds the local state size limit; nothing was graded."
+BODY_SIZE_ERROR = "The serialized grading request exceeds the local byte size limit; nothing was graded."
+
+
+class RequestTooLarge(ValueError):
+    pass
 
 
 def configure_offline():
@@ -68,8 +99,10 @@ def validate_request(body):
     if body["model"] != MODEL_NAME:
         raise ValueError()
     state, questions = body["state"], body["questions"]
-    if not isinstance(state, str) or not state.strip() or len(state) > MAX_STATE_CHARS:
+    if not isinstance(state, str) or not state.strip():
         raise ValueError()
+    if len(state) > MAX_STATE_CHARS:
+        raise RequestTooLarge(STATE_SIZE_ERROR)
     if not isinstance(questions, dict) or not 1 <= len(questions) <= 32:
         raise ValueError()
     for key, question in questions.items():
@@ -125,10 +158,12 @@ def create_app(agent, max_context=DEFAULT_CONTEXT, device="cpu"):
         try:
             raw = bytearray()
             async for chunk in request.stream():
+                if len(raw) + len(chunk) > MAX_BODY_BYTES:
+                    return result({"error": BODY_SIZE_ERROR}, 413)
                 raw.extend(chunk)
-                if len(raw) > MAX_BODY_BYTES:
-                    return result({"error": "Request exceeds the local size limit."}, 413)
             state, questions = validate_request(json.loads(raw))
+        except RequestTooLarge:
+            return result({"error": STATE_SIZE_ERROR}, 413)
         except Exception:
             return result({"error": "Invalid text-only SystemOne request."}, 422)
         if not lock.acquire(blocking=False):
@@ -150,8 +185,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--reader-dir", type=Path, default=DEFAULT_READER_DIR)
-    parser.add_argument("--device", choices=("cpu", "mps", "cuda"),
-                        default="mps" if sys.platform == "darwin" else "cpu")
+    parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto",
+                        help="Auto uses MPS when available, otherwise CPU. CUDA is opt-in.")
     parser.add_argument("--max-context", type=int, default=DEFAULT_CONTEXT)
     parser.add_argument("--port", type=int, default=1239)
     args = parser.parse_args(argv)
@@ -161,9 +196,10 @@ def main(argv=None):
     print("Verifying and loading local Laya/Vega. Runtime and request output are disabled.", flush=True)
     try:
         with silence_process():
-            agent = load_runtime(args.model_dir, args.reader_dir, args.device, args.max_context)
+            device = resolve_device(args.device)
+            agent = load_runtime(args.model_dir, args.reader_dir, device, args.max_context)
             import uvicorn
-            uvicorn.run(create_app(agent, args.max_context, args.device), host="127.0.0.1",
+            uvicorn.run(create_app(agent, args.max_context, device), host="127.0.0.1",
                         port=args.port, workers=1, access_log=False, log_config=None)
     except KeyboardInterrupt:
         return 0

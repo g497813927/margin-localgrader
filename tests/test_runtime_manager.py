@@ -138,13 +138,14 @@ def test_unknown_ids_cannot_select_commands_or_processes(value, harness):
     assert fake.calls == fake.signals == []
 
 
+@pytest.mark.parametrize("runtime_id", ["ollama", "vega"])
 @pytest.mark.parametrize("probe", ["ready", "occupied", "unknown"])
-def test_existing_or_unverifiable_services_are_never_started_adopted_or_stopped(probe, harness):
+def test_existing_or_unverifiable_services_are_never_started_adopted_or_stopped(runtime_id, probe, harness):
     manager, fake = harness
-    fake.states["ollama"] = probe
-    manager.start("ollama")
-    eventually(lambda: snapshot(manager, "ollama")["state"] != "starting")
-    result = manager.stop("ollama")
+    fake.states[runtime_id] = probe
+    manager.start(runtime_id)
+    eventually(lambda: snapshot(manager, runtime_id)["state"] != "starting")
+    result = manager.stop(runtime_id)
     assert result["state"] == ("error" if probe == "unknown" else "external")
     assert not result["owned"] and not result["can_start"] and not result["can_stop"]
     assert fake.calls == fake.signals == []
@@ -438,3 +439,34 @@ def test_health_accepts_reviewed_ollama_patch_version(monkeypatch, version):
         return httpx.Response(200, json=value)
     mock_health(monkeypatch, response)
     assert runtime._probe("ollama") == "ready"
+
+
+
+def test_vega_launcher_selects_its_own_available_device():
+    assert runtime.SPECS["vega"].arguments == ()
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps", "cuda"])
+@pytest.mark.parametrize("context", [256, 8192, 32768, 73728])
+def test_vega_health_accepts_supported_manual_device_and_context(monkeypatch, device, context):
+    def response(request):
+        key = (request.url.port, request.url.path)
+        value = dict(HEALTH[key])
+        value.update(device=device, max_context=context)
+        return httpx.Response(200, json=value)
+    mock_health(monkeypatch, response)
+    assert runtime._probe("vega") == "ready"
+
+
+@pytest.mark.parametrize("changed", [
+    {"model": "other"}, {"revision": "other"}, {"reader_revision": "other"},
+    {"text_only": False}, {"ok": False}, {"device": "auto"}, {"device": None},
+    {"device": ["cpu"]}, {"max_context": 255}, {"max_context": 73729},
+    {"max_context": True}, {"max_context": 32768.0}, {"max_context": "32768"},
+])
+def test_vega_health_rejects_invalid_identity_or_configuration(monkeypatch, changed):
+    def response(request):
+        value = {**HEALTH[(1239, "/health")], **changed}
+        return httpx.Response(200, json=value)
+    mock_health(monkeypatch, response)
+    assert runtime._probe("vega") == "occupied"

@@ -44,16 +44,28 @@ class InvalidOutput(RuntimeError):
     pass
 
 
+def setup_file_label(path):
+    """Expose only pinned public release filenames, never user-selected paths."""
+    name = Path(path).name
+    release_name = name.removesuffix(".part")
+    return name if release_name in MODEL_FILES or release_name in READER_FILES else "The pinned setup file"
+
+
 def verify_file(path, expected):
     size, digest = expected
-    if not path.is_file() or path.stat().st_size != size:
-        raise ValueError("A pinned Vega setup file is missing or incomplete; run scripts/setup_vega.py.")
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            hasher.update(chunk)
+    label = setup_file_label(path)
+    recovery = "Move the corrupt target or .part file aside, then rerun python scripts/setup_vega.py."
+    try:
+        if not path.is_file() or path.stat().st_size != size:
+            raise ValueError(f"{label} is missing or incomplete. {recovery}")
+        hasher = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                hasher.update(chunk)
+    except OSError:
+        raise ValueError(f"{label} could not be read. Check local file access, then rerun python scripts/setup_vega.py.") from None
     if hasher.hexdigest() != digest:
-        raise ValueError("Vega setup checksum mismatch; the file will not be used.")
+        raise ValueError(f"{label} checksum mismatch. {recovery}")
 
 
 def verify_local_files(model_dir=DEFAULT_MODEL_DIR, reader_dir=DEFAULT_READER_DIR):
@@ -90,17 +102,26 @@ def verify_runtime_versions():
             raise RuntimeError("Install the pinned requirements-vega.txt before starting Vega.")
 
 
-def load_runtime(model_dir, reader_dir, device, max_context):
-    validate_context(max_context)
-    if device not in {"cpu", "mps", "cuda"}:
-        raise ValueError("Choose cpu, mps, or cuda explicitly.")
-    model_dir, reader_dir = verify_local_files(model_dir, reader_dir)
-    verify_runtime_versions()
+def resolve_device(device):
+    if device not in {"auto", "cpu", "mps", "cuda"}:
+        raise ValueError("Choose auto, cpu, mps, or cuda.")
+    if device == "cpu":
+        return device
     import torch
+    if device == "auto":
+        return "mps" if torch.backends.mps.is_available() else "cpu"
     if device == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("MPS is unavailable; choose CPU explicitly.")
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; choose CPU explicitly.")
+    return device
+
+
+def load_runtime(model_dir, reader_dir, device, max_context):
+    validate_context(max_context)
+    model_dir, reader_dir = verify_local_files(model_dir, reader_dir)
+    verify_runtime_versions()
+    device = resolve_device(device)
     from laya import VegaAgent
     agent = VegaAgent(vegaml=str(model_dir), backbone=str(reader_dir), device=device,
                       max_len=max_context, mode="engine", token=False)
@@ -195,7 +216,9 @@ def safe_result(response, questions, expected_tokens):
                 if not _probability(answer[field]):
                     raise InvalidOutput()
                 clean[key][field] = answer[field]
-        if answer.get("route") in {"auto", "review"}:
+        if "route" in answer:
+            if not isinstance(answer["route"], str) or answer["route"] not in ("auto", "review"):
+                raise InvalidOutput()
             clean[key]["route"] = answer["route"]
         if type(answer.get("unbound")) is bool:
             clean[key]["unbound"] = answer["unbound"]

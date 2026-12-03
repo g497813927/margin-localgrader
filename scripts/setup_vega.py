@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from grader.vega_runtime import (DEFAULT_MODEL_DIR, DEFAULT_READER_DIR, MODEL_FILES,
                                  READER_FILES, READER_REPOSITORY, READER_REVISION,
-                                 REPOSITORY, REVISION, verify_file, verify_local_files)
+                                 REPOSITORY, REVISION, setup_file_label, verify_file, verify_local_files)
 
 
 def install_files(directory, repository, revision, manifest, offline=False):
@@ -20,17 +20,17 @@ def install_files(directory, repository, revision, manifest, offline=False):
         if path.is_file():
             verify_file(path, expected)
             continue
-        if offline:
-            raise ValueError("Vega setup is incomplete; offline verification cannot download missing files.")
-        directory.mkdir(parents=True, exist_ok=True)
         partial = directory / (name + ".part")
         size = expected[0]
         present = partial.stat().st_size if partial.exists() else 0
         if present > size:
-            raise ValueError("A partial file is larger than the pinned release; move it aside before retrying.")
-        if shutil.disk_usage(directory).free < size - present + 100 * 1024 * 1024:
-            raise ValueError("Insufficient disk space for the remaining Vega setup files.")
+            raise ValueError(f"{setup_file_label(partial)} is larger than the pinned release. Move the corrupt target or .part file aside, then rerun python scripts/setup_vega.py.")
         if present < size:
+            if offline:
+                raise ValueError("Vega setup is incomplete; offline verification cannot download missing files.")
+            directory.mkdir(parents=True, exist_ok=True)
+            if shutil.disk_usage(directory).free < size - present + 100 * 1024 * 1024:
+                raise ValueError("Insufficient disk space for the remaining Vega setup files.")
             curl = shutil.which("curl")
             if not curl:
                 raise ValueError("Install curl before running the explicit setup download.")
@@ -59,8 +59,10 @@ def main(argv=None):
     if reader_dir.name != "Qwen3.5-0.8B":
         parser.error("The calibrated reader directory must be named Qwen3.5-0.8B.")
     needs_download = any(not (directory / name).is_file()
+                         and (not (directory / (name + ".part")).is_file()
+                              or (directory / (name + ".part")).stat().st_size < expected[0])
                          for directory, manifest in ((model_dir, MODEL_FILES), (reader_dir, READER_FILES))
-                         for name in manifest)
+                         for name, expected in manifest.items())
     if needs_download and not args.offline and not args.yes:
         try:
             answer = input("Download the pinned Vega and Qwen3.5-0.8B setup files from Hugging Face (about 1.84 GB total)? [y/N] ")

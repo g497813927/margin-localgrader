@@ -59,3 +59,20 @@ def test_vega_limits_and_abstention_are_actionable(monkeypatch):
     for message, expected in cases:
         with pytest.raises(providers.LocalInputError, match=expected):
             call_provider(monkeypatch, httpx.Response(422, json={"error": message}))
+
+
+@pytest.mark.parametrize("message", [
+    "The serialized grading context exceeds the local state size limit; nothing was graded.",
+    "The serialized grading request exceeds the local byte size limit; nothing was graded.",
+])
+def test_known_vega_transport_size_error_is_actionable(monkeypatch, message):
+    with pytest.raises(providers.LocalInputError, match="serialized grading input") as error:
+        call_provider(monkeypatch, httpx.Response(413, json={"error": message}))
+    assert "Shorten the assignment, rubric, guidance, or submission" in str(error.value)
+    assert "No text was truncated or graded" in str(error.value)
+
+
+def test_unknown_size_error_does_not_expose_server_text(monkeypatch):
+    with pytest.raises(providers.LocalRuntimeError, match="HTTP 413") as error:
+        call_provider(monkeypatch, httpx.Response(413, json={"error": "PRIVATE_INPUT_ERROR"}))
+    assert "PRIVATE_INPUT_ERROR" not in str(error.value)

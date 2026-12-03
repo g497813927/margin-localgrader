@@ -80,3 +80,63 @@ def test_offline_main_does_not_prompt_or_download(tmp_path, monkeypatch):
     assert stopped.value.code == 1
     download.assert_not_called()
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_complete_partial_promotes_without_free_space_or_download(tmp_path, monkeypatch, offline):
+    (tmp_path / "weights.bin.part").write_bytes(b"synthetic weights")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: pytest.fail("Completed file needs no space reserve"))
+    monkeypatch.setattr(setup_vega.subprocess, "run", lambda *_a, **_k: pytest.fail("Completed file needs no download"))
+    setup_vega.install_files(tmp_path, "repo", "revision", manifest(), offline=offline)
+    assert (tmp_path / "weights.bin").read_bytes() == b"synthetic weights"
+    assert not (tmp_path / "weights.bin.part").exists()
+
+
+def test_unfinished_partial_still_reserves_download_space(tmp_path, monkeypatch):
+    (tmp_path / "weights.bin.part").write_bytes(b"syn")
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    monkeypatch.setattr(setup_vega.subprocess, "run", lambda *_a, **_k: pytest.fail("Insufficient space must block download"))
+    with pytest.raises(ValueError, match="Insufficient disk space"):
+        setup_vega.install_files(tmp_path, "repo", "revision", manifest())
+
+
+@pytest.mark.parametrize("filename", ["engine.safetensors", "engine.safetensors.part"])
+@pytest.mark.parametrize("content", [b"bad", b"corrupted weights"])
+def test_corruption_identifies_public_filename_and_recovery_without_private_path(tmp_path, filename, content):
+    private = tmp_path / "PRIVATE_LOCAL_DIRECTORY"
+    private.mkdir()
+    path = private / filename
+    path.write_bytes(content)
+    with pytest.raises(ValueError) as error:
+        vega_runtime.verify_file(path, next(iter(manifest().values())))
+    message = str(error.value)
+    assert filename in message and "Move the corrupt target or .part file aside" in message
+    assert "python scripts/setup_vega.py" in message
+    assert "PRIVATE_LOCAL_DIRECTORY" not in message and str(tmp_path) not in message
+
+
+def test_arbitrary_filename_and_read_error_are_not_exposed(tmp_path, monkeypatch):
+    path = tmp_path / "PRIVATE_FILENAME"
+    path.write_bytes(b"synthetic weights")
+    def unreadable(*_a, **_k):
+        raise OSError("PRIVATE_OS_ERROR")
+    monkeypatch.setattr(type(path), "open", unreadable)
+    with pytest.raises(ValueError) as error:
+        vega_runtime.verify_file(path, next(iter(manifest().values())))
+    assert "PRIVATE" not in str(error.value)
+    assert "could not be read" in str(error.value)
+
+
+def test_complete_partials_do_not_prompt_for_download_permission(tmp_path, monkeypatch):
+    model = tmp_path / "vega"
+    reader = tmp_path / "Qwen3.5-0.8B"
+    for directory in (model, reader):
+        directory.mkdir()
+        (directory / "weights.bin.part").write_bytes(b"synthetic weights")
+    monkeypatch.setattr(setup_vega, "MODEL_FILES", manifest())
+    monkeypatch.setattr(setup_vega, "READER_FILES", manifest())
+    monkeypatch.setattr(setup_vega, "verify_local_files", Mock())
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("No download is needed"))
+    monkeypatch.setattr(setup_vega.shutil, "disk_usage", lambda _: pytest.fail("No space reserve needed"))
+    setup_vega.main(["--model-dir", str(model), "--reader-dir", str(reader)])
+    assert all((directory / "weights.bin").is_file() for directory in (model, reader))

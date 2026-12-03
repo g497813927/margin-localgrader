@@ -202,3 +202,120 @@ def test_runtime_accepts_pinned_torch_platform_build_suffix(monkeypatch):
     versions["vegaml"] = "0.20.4"
     with pytest.raises(RuntimeError, match="requirements-vega"):
         runtime.verify_runtime_versions()
+
+
+@pytest.mark.parametrize("route", [None, [], {}, True, False, 0, "invalid"])
+def test_invalid_supplied_route_is_rejected(route):
+    raw = response()
+    raw["answers"]["criterion"]["route"] = route
+    with pytest.raises(runtime.InvalidOutput):
+        runtime.safe_result(raw, QUESTIONS, 42)
+
+
+def test_optional_route_can_be_absent():
+    raw = response()
+    raw["answers"]["criterion"].pop("route")
+    assert "route" not in runtime.safe_result(raw, QUESTIONS, 42)["answers"]["criterion"]
+
+
+@pytest.mark.parametrize("fill", ["x", "界", "😀", '"', "\\", "\x01"])
+@pytest.mark.parametrize("level_count", [2, 12])
+def test_maximum_grade_fields_reach_token_validation_without_transport_truncation(monkeypatch, fill, level_count):
+    import json
+    from grader.harness import build_plan
+    from grader.schemas import GradeRequest
+    request = GradeRequest.model_validate({
+        "text": fill * 200000,
+        "assignment_details": fill * 20000,
+        "grading_guidance": fill * 12000,
+        "submission_type": "code",
+        "settings": {"provider": "systemone", "model": "laya-vega", "max_input_chars": 200000},
+        "rubric": {"title": fill * 200, "instructions": fill * 20000, "criteria": [{
+            "id": "criterion", "name": fill * 200, "description": fill * 4000,
+            "levels": [{"id": f"level_{i}", "label": fill * 120, "description": fill * 4000, "points": i}
+                       for i in range(level_count)],
+        }]},
+    })
+    state, questions, _ = build_plan(request)[0]
+    assert len(state) > 200000
+    infer = Mock(side_effect=runtime.ContextExceeded())
+    monkeypatch.setattr(run_vega, "infer_complete", infer)
+    client = TestClient(run_vega.create_app(object()), base_url="http://127.0.0.1")
+    for ensure_ascii in (False, True):
+        encoded = json.dumps({"model": "laya-vega", "state": state, "questions": questions},
+                             ensure_ascii=ensure_ascii).encode("utf-8")
+        assert len(encoded) <= run_vega.MAX_BODY_BYTES
+        result = client.post("/v1/systemone", content=encoded, headers={"content-type": "application/json"})
+        assert result.status_code == 422
+        assert result.json()["error"] == "Input exceeds the complete-input token limit; nothing was graded."
+        assert infer.call_args.args[1:3] == (state, questions)
+    assert infer.call_count == 2
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_serialized_state_boundary_is_explicit_and_never_truncated(monkeypatch, oversize):
+    infer = Mock(return_value={"accepted": True})
+    monkeypatch.setattr(run_vega, "infer_complete", infer)
+    client = TestClient(run_vega.create_app(object()), base_url="http://127.0.0.1")
+    state = "x" * (run_vega.MAX_STATE_CHARS + int(oversize))
+    result = client.post("/v1/systemone", json={"model": "laya-vega", "state": state, "questions": QUESTIONS})
+    if oversize:
+        assert result.status_code == 413
+        assert result.json() == {"error": run_vega.STATE_SIZE_ERROR}
+        infer.assert_not_called()
+    else:
+        assert result.status_code == 200
+        assert infer.call_args.args[1] == state
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_serialized_byte_boundary_counts_bytes_and_reports_size_error(monkeypatch, oversize):
+    import json
+    infer = Mock(return_value={"accepted": True})
+    monkeypatch.setattr(run_vega, "infer_complete", infer)
+    client = TestClient(run_vega.create_app(object()), base_url="http://127.0.0.1")
+    encoded = json.dumps({"model": "laya-vega", "state": "😀", "questions": QUESTIONS}, ensure_ascii=False).encode()
+    encoded += b" " * (run_vega.MAX_BODY_BYTES - len(encoded) + int(oversize))
+    result = client.post("/v1/systemone", content=encoded, headers={"content-type": "application/json"})
+    assert result.headers["cache-control"] == "no-store"
+    if oversize:
+        assert result.status_code == 413
+        assert result.json() == {"error": run_vega.BODY_SIZE_ERROR}
+        infer.assert_not_called()
+    else:
+        assert result.status_code == 200
+        assert infer.call_args.args[1] == "😀"
+
+
+@pytest.mark.parametrize("mps_available,expected", [(False, "cpu"), (True, "mps")])
+def test_auto_device_falls_back_to_cpu_and_health_reports_selected_device(monkeypatch, mps_available, expected):
+    from contextlib import nullcontext
+    torch = SimpleNamespace(backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps_available)),
+                            cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(run_vega, "configure_offline", Mock())
+    monkeypatch.setattr(run_vega, "silence_process", nullcontext)
+    load = Mock(return_value=object())
+    monkeypatch.setattr(run_vega, "load_runtime", load)
+    serve = Mock()
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(run=serve))
+    assert run_vega.main([]) == 0
+    assert load.call_args.args[2] == expected
+    app = serve.call_args.args[0]
+    assert TestClient(app, base_url="http://127.0.0.1").get("/health").json()["device"] == expected
+    assert serve.call_args.kwargs["host"] == "127.0.0.1"
+    assert serve.call_args.kwargs["access_log"] is False
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_explicit_unavailable_device_does_not_silently_fall_back(monkeypatch, device):
+    torch = SimpleNamespace(backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+                            cuda=SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        runtime.resolve_device(device)
+
+
+def test_explicit_cpu_resolution_needs_no_optional_dependency(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert runtime.resolve_device("cpu") == "cpu"

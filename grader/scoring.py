@@ -136,6 +136,10 @@ def score_response(request: GradeRequest, response: dict):
     if abstained_count:
         if request.settings.scoring_mode == "suggest":
             warnings.append(f"The model abstained on {abstained_count} criteria. Their provisional points are application suggestions from the highest-probability rubric levels, not native model decisions. The total includes these suggestions; review them before use.")
+            other_review_count = sum(row["needs_review"] and not row.get("model_abstained", False) for row in rows)
+            if other_review_count:
+                noun, verb = ("suggestion", "requires") if other_review_count == 1 else ("suggestions", "require")
+                warnings.append(f"{other_review_count} other criterion {noun} also {verb} review. Their points are provisional; the review signal does not lower or remove points in this mode.")
         else:
             warnings.append(f"The model abstained on {abstained_count} criteria. Those scores and the overall model score are unassigned, not zero; the subtotal includes only the other scored criteria.")
             strict_count = withheld_count - abstained_count

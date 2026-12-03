@@ -212,6 +212,11 @@ def _systemone_error(status: int, raw: bytes) -> None:
             "The complete assignment details, rubric, guidance, and submission exceed this local model's token capacity. "
             "Prepare a shorter assignment reference locally, review it, and grade again, or use a model with a larger context. "
             "No text was truncated or graded.")
+    if status == 413 and message in (
+            "The serialized grading context exceeds the local state size limit; nothing was graded.",
+            "The serialized grading request exceeds the local byte size limit; nothing was graded."):
+        raise LocalInputError("The complete serialized grading input exceeds the local server size limit. "
+                              "Shorten the assignment, rubric, guidance, or submission. No text was truncated or graded.")
     if status == 409:
         raise LocalRuntimeError("The local model is busy. Wait for the current request before grading again.")
     if status == 422 and message == "Vega allows 256 instruction tokens and 32 tokens per rubric level; shorten the decision question or level wording. Nothing was graded.":

@@ -47,7 +47,7 @@ SPECS = MappingProxyType({
     "clef": RuntimeSpec("run_clef.py", (1235,)),
     "startlux": RuntimeSpec("run_startlux.py", (1236, 1237)),
     "d3": RuntimeSpec("run_d3.py", (1238,), ("--device", D3_DEVICE)),
-    "vega": RuntimeSpec("run_vega.py", (1239,), ("--device", D3_DEVICE)),
+    "vega": RuntimeSpec("run_vega.py", (1239,)),
     "ollama": RuntimeSpec("run_ollama.py", (11435,)),
 })
 MESSAGES = {
@@ -154,8 +154,9 @@ def _probe(runtime_id):
                 valid = (health.get("ok") is True and health.get("model") == "laya-vega"
                          and health.get("revision") == VEGA_REVISION
                          and health.get("reader_revision") == VEGA_READER_REVISION
-                         and health.get("text_only") is True and health.get("device") == D3_DEVICE
-                         and health.get("max_context") == 32768)
+                         and health.get("text_only") is True and health.get("device") in {"cpu", "mps", "cuda"}
+                         and type(health.get("max_context")) is int
+                         and 256 <= health["max_context"] <= 73728)
             else:
                 version = _metadata(client, 11435, "/api/version")
                 cloud = _metadata(client, 11435, "/api/status").get("cloud", {})
