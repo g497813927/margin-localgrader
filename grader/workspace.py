@@ -20,7 +20,7 @@ WINDOWS = os.name == "nt"
 class WorkspaceEntry(StrictModel):
     id: str = Field(min_length=1, max_length=64)
     enabled: bool = Field(default=True, strict=True)
-    preset_id: Literal["laya", "clef", "startlux", "d3"] | None = None
+    preset_id: Literal["laya", "clef", "startlux", "d3", "vega"] | None = None
     settings: Settings
 
     _valid_id = field_validator("id")(Level.valid_id.__func__)
@@ -52,6 +52,9 @@ def model_catalog():
          Settings(provider="systemone", model="StartLux-Decision-v1-4B-Q8_0", endpoint="http://127.0.0.1:1236/v1/systemone"), "startlux"),
         ("d3", "Decision 3.0 Mini", "Local PyTorch decision model on port 1238.",
          Settings(provider="systemone", model="d3-mini", endpoint="http://127.0.0.1:1238/v1/systemone"), "d3"),
+        ("vega", "Laya / Vega", "Long-context Laya with a calibrated local 0.8B reader on port 1239.",
+         Settings(provider="systemone", display_name="Laya / Vega", model="laya-vega",
+                  endpoint="http://127.0.0.1:1239/v1/systemone", max_input_chars=200000), "vega"),
     ]
     return {"models": [{"id": key, "name": name, "description": description,
                          "settings": settings.model_dump(), "service_id": service,
@@ -63,7 +66,7 @@ def model_catalog():
 def default_workspace():
     return Workspace(models=[WorkspaceEntry(id=item["id"], preset_id=item["id"],
                                              settings=Settings(**item["settings"]))
-                             for item in model_catalog()["models"]])
+                             for item in model_catalog()["models"] if item["id"] != "vega"])
 
 
 def parse_workspace(data: bytes):

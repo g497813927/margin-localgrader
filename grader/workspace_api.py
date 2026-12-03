@@ -11,7 +11,7 @@ from .workspace import MAX_WORKSPACE_BYTES, ROOT, WorkspaceStore, model_catalog,
 
 workspace_store = WorkspaceStore()
 runtime_manager = RuntimeManager()
-RUNTIME_NAMES = {"clef": "Clef-Flash", "startlux": "StartLux Decision 4B",
+RUNTIME_NAMES = {"vega": "Laya / Vega", "clef": "Clef-Flash", "startlux": "StartLux Decision 4B",
                  "d3": "Decision 3.0 Mini", "ollama": "Local explanation and vision service"}
 
 

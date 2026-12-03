@@ -230,6 +230,7 @@ class ExplanationDecision(StrictModel):
     model: str = Field(min_length=1, max_length=1000)
     endpoint: str | None = Field(default=None, max_length=500)
     ok: bool = Field(strict=True)
+    abstained: bool = Field(default=False, strict=True)
     level_id: str | None = Field(default=None, max_length=64)
     points: float | None = Field(default=None, ge=0, le=10000, strict=True)
 

@@ -59,7 +59,7 @@ def harness(monkeypatch):
             self.processes, self.calls, self.signals = [], [], []
 
         def popen(self, command, **options):
-            key = next(key for key, spec in runtime.SPECS.items() if command[1].endswith('/' + spec.script))
+            key = next(key for key, spec in runtime.SPECS.items() if Path(command[1]).name == spec.script)
             self.calls.append((key, command, options))
             process = FakeProcess(100000 + len(self.processes))
             self.processes.append(process)
@@ -74,6 +74,8 @@ def harness(monkeypatch):
 
     fake = Harness()
     monkeypatch.setattr(runtime, "IS_WINDOWS", False)
+    # The POSIX path is fully mocked even on Windows, which lacks SIGKILL.
+    monkeypatch.setattr(runtime.signal, "SIGKILL", getattr(runtime.signal, "SIGKILL", 9), raising=False)
     # A clean source checkout need not contain a project .venv. Process creation
     # remains fully mocked; use the test interpreter only for the file preflight.
     monkeypatch.setattr(runtime, "PYTHON", Path(sys.executable))
@@ -86,7 +88,7 @@ def harness(monkeypatch):
     manager.shutdown()
 
 
-@pytest.mark.parametrize("runtime_id", ["clef", "startlux", "d3", "ollama"])
+@pytest.mark.parametrize("runtime_id", ["clef", "startlux", "d3", "vega", "ollama"])
 def test_fixed_launcher_lifecycle_is_owned_and_quiet(runtime_id, harness):
     manager, fake = harness
     response = manager.start(runtime_id)
@@ -109,6 +111,7 @@ def test_fixed_launcher_lifecycle_is_owned_and_quiet(runtime_id, harness):
 
 
 def test_environment_uses_allowlist_preserves_home_and_drops_secrets_tracing_and_proxies(monkeypatch):
+    monkeypatch.setattr(runtime, "IS_WINDOWS", False)
     inherited = {"HOME": "/Users/test", "PATH": "/PRIVATE/bin", "LANG": "en_US.UTF-8",
                  "HTTPS_PROXY": "PRIVATE_PROXY", "http_proxy": "PRIVATE_PROXY", "HF_TOKEN": "PRIVATE_TOKEN",
                  "PYTHONPATH": "PRIVATE_IMPORT", "PYTHONHOME": "PRIVATE_IMPORT",
@@ -135,13 +138,14 @@ def test_unknown_ids_cannot_select_commands_or_processes(value, harness):
     assert fake.calls == fake.signals == []
 
 
+@pytest.mark.parametrize("runtime_id", ["ollama", "vega"])
 @pytest.mark.parametrize("probe", ["ready", "occupied", "unknown"])
-def test_existing_or_unverifiable_services_are_never_started_adopted_or_stopped(probe, harness):
+def test_existing_or_unverifiable_services_are_never_started_adopted_or_stopped(runtime_id, probe, harness):
     manager, fake = harness
-    fake.states["ollama"] = probe
-    manager.start("ollama")
-    eventually(lambda: snapshot(manager, "ollama")["state"] != "starting")
-    result = manager.stop("ollama")
+    fake.states[runtime_id] = probe
+    manager.start(runtime_id)
+    eventually(lambda: snapshot(manager, runtime_id)["state"] != "starting")
+    result = manager.stop(runtime_id)
     assert result["state"] == ("error" if probe == "unknown" else "external")
     assert not result["owned"] and not result["can_start"] and not result["can_stop"]
     assert fake.calls == fake.signals == []
@@ -302,6 +306,9 @@ HEALTH = {
     (1237, "/v1/models"): {"data": [{"id": "startlux-decision-4b-q8"}]},
     (1238, "/health"): {"ok": True, "model": "d3-mini", "revision": runtime.D3_REVISION,
                          "device": runtime.D3_DEVICE, "text_only": True, "max_context": 8192},
+    (1239, "/health"): {"ok": True, "model": "laya-vega", "revision": runtime.VEGA_REVISION,
+                         "reader_revision": runtime.VEGA_READER_REVISION,
+                         "device": runtime.D3_DEVICE, "text_only": True, "max_context": 32768},
     (11435, "/api/version"): {"version": "0.40.3"},
     (11435, "/api/status"): {"cloud": {"disabled": True, "source": "env"}},
 }
@@ -386,7 +393,7 @@ def test_windows_environment_uses_scripts_and_system_paths_without_inherited_pro
     environment = runtime.clean_environment()
     assert environment["SystemRoot"] == "C:/Windows" and environment["TEMP"] == "C:/Temp"
     assert str(runtime.ROOT / ".venv/Scripts") in environment["PATH"]
-    assert "C:/Windows/System32" in environment["PATH"] and ";" in environment["PATH"]
+    assert str(Path("C:/Windows") / "System32") in environment["PATH"] and ";" in environment["PATH"]
     assert "PRIVATE" not in json.dumps(environment)
 
 
@@ -396,7 +403,7 @@ def test_windows_stop_targets_only_live_owned_process_tree(monkeypatch):
     calls = []
     def run(command, **kwargs):
         calls.append(command)
-        assert command == ["C:/Windows/System32/taskkill.exe", "/PID", "12345", "/T", "/F"]
+        assert command == [str(Path("C:/Windows") / "System32" / "taskkill.exe"), "/PID", "12345", "/T", "/F"]
         assert kwargs["shell"] is False and kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
         return type("Result", (), {"returncode": 0})()
     monkeypatch.setattr(runtime.subprocess, "run", run)
@@ -432,3 +439,34 @@ def test_health_accepts_reviewed_ollama_patch_version(monkeypatch, version):
         return httpx.Response(200, json=value)
     mock_health(monkeypatch, response)
     assert runtime._probe("ollama") == "ready"
+
+
+
+def test_vega_launcher_selects_its_own_available_device():
+    assert runtime.SPECS["vega"].arguments == ()
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps", "cuda"])
+@pytest.mark.parametrize("context", [256, 8192, 32768, 73728])
+def test_vega_health_accepts_supported_manual_device_and_context(monkeypatch, device, context):
+    def response(request):
+        key = (request.url.port, request.url.path)
+        value = dict(HEALTH[key])
+        value.update(device=device, max_context=context)
+        return httpx.Response(200, json=value)
+    mock_health(monkeypatch, response)
+    assert runtime._probe("vega") == "ready"
+
+
+@pytest.mark.parametrize("changed", [
+    {"model": "other"}, {"revision": "other"}, {"reader_revision": "other"},
+    {"text_only": False}, {"ok": False}, {"device": "auto"}, {"device": None},
+    {"device": ["cpu"]}, {"max_context": 255}, {"max_context": 73729},
+    {"max_context": True}, {"max_context": 32768.0}, {"max_context": "32768"},
+])
+def test_vega_health_rejects_invalid_identity_or_configuration(monkeypatch, changed):
+    def response(request):
+        value = {**HEALTH[(1239, "/health")], **changed}
+        return httpx.Response(200, json=value)
+    mock_health(monkeypatch, response)
+    assert runtime._probe("vega") == "occupied"
