@@ -80,6 +80,63 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(get('submission-counts').hidden,true);
     assert.equal(requests.length,0);
   }
+  // Empty text does not mean the user has no work in progress.
+  for (const kind of ['document','project','visual']) {
+    const {test,get,pending,win}=setup(); test.bindEvents();
+    const project=kind==='project';
+    if(project) test.selectSubmissionMode('project');
+    const file={name:project?'sample.zip':kind==='visual'?'chart.png':'sample.pdf',size:100};
+    const importing=project?test.extractProject(file):test.extractFile(file,'submission');
+    const request=pending();
+    let prompts=0;
+    const next=project?'document':'project';
+    win.confirm=()=>{prompts+=1;return false;};
+    test.selectSubmissionMode(next);
+    assert.equal(prompts,1,kind);
+    assert.notEqual(test.state.submissionMode,next);
+    assert.equal(request.options.signal.aborted,false);
+    win.confirm=()=>true;
+    test.selectSubmissionMode(next);
+    assert.equal(test.state.submissionMode,next);
+    assert.equal(request.options.signal.aborted,true);
+    respond(request,{text:'Late result',files:[],warnings:[]});
+    await importing;
+    assert.equal(get('submission-text').value,'');
+    assert.equal(test.state.documentImport,null);
+    assert.equal(test.state.vision.file,null);
+    assert.equal(test.state.project.files.length,0);
+    assert.equal(get('global-status').hidden,true);
+  }
+  {
+    const {test,get,win}=setup();
+    test.state.vision.file={name:'selected.png',size:100};
+    win.confirm=()=>false;
+    test.selectSubmissionMode('project');
+    assert.equal(test.state.vision.file.name,'selected.png');
+    assert.equal(test.state.submissionMode,'document');
+    assert.equal(get('submission-text').value,'');
+  }
+  // Keep keyboard focus actionable even when adding another criterion is disabled.
+  {
+    const {test,get,requests,focused}=setup(); test.bindEvents();
+    get('submission-text').value='Synthetic draft';
+    const rubric=test.state.rubric;
+    rubric.criteria=Array.from({length:34},(_,i)=>({...rubric.criteria[0],id:'item'+i}));
+    get('rubric-file').files=[{name:'large.json',size:20000,text:async()=>JSON.stringify(rubric)}];
+    await get('rubric-file').listeners.get('change')();
+    await test.grade();
+    for (const excess of [2,1]) {
+      assert.equal(get('criteria-editor').children.length,32+excess);
+      const card=get('criteria-editor').children[32];
+      assert.equal(card.open,true);
+      assert.equal(focused(),card.querySelector('.remove-criterion'));
+      assert.equal(get('add-criterion').disabled,true);
+      focused().click();
+    }
+    assert.equal(focused(),get('criteria-editor').lastElementChild.querySelector('.criterion-summary'));
+    assert.equal(test.state.rubric.criteria.length,32);
+    assert.equal(requests.length,0);
+  }
   // Reveal invalid fields even when a criterion was collapsed before grading.
   {
     const {test,get,requests,focused}=setup(); test.bindEvents();

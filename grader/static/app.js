@@ -7,6 +7,7 @@
   const DEFAULT_VISION_MODEL = "openbmb/minicpm-v4.7:1b";
   const MAX_ASSIGNMENT_CHARS = 200000;
   const MAX_REFERENCE_CHARS = 4000;
+  const MAX_CRITERIA = 32;
   state.assignmentReference = { draft: "", applied: null, busy: false, epoch: 0, controller: null };
   let assignmentCacheRequest = 0;
   state.visionSettings = { model: DEFAULT_VISION_MODEL, auto_detect: true, detailed_crops: true };
@@ -15,6 +16,7 @@
   state.lint = { busy: false, epoch: 0, controller: null, result: null };
   state.student = { busy: false, epoch: 0, controller: null, activeKind: null, selected: new Set(), result: null, coverageResult: null };
   state.submissionMode = "document";
+  state.documentImport = null;
   state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
   const selectedEntries = () => state.models.filter((entry) => entry.enabled);
@@ -134,8 +136,9 @@
 
   function selectSubmissionMode(mode) {
     if (!["document", "project"].includes(mode) || mode === state.submissionMode) return;
-    const hasSubmission = $("submission-text").value || $("submission-name").value ||
-      state.project.files.length || state.vision.prepared || state.comparison;
+    const hasSubmission = $("submission-text").value || $("submission-name").value || state.comparison ||
+      state.documentImport || state.project.loading || state.project.files.length ||
+      state.vision.busy || state.vision.file || state.vision.prepared;
     if (hasSubmission && !window.confirm("Switch workflows and clear this submission and its results? Your assignment and rubric will stay.")) return;
     state.submissionMode = mode;
     renderSubmissionMode();
@@ -769,6 +772,19 @@
     }
   }
 
+  function focusRubricAction() {
+    const cards = $("criteria-editor").children;
+    const excess = cards[MAX_CRITERIA];
+    if (excess) {
+      excess.open = true;
+      excess.querySelector(".remove-criterion").focus();
+    } else if ($("add-criterion").disabled) {
+      cards[cards.length - 1]?.querySelector(".criterion-summary").focus();
+    } else {
+      $("add-criterion").focus();
+    }
+  }
+
   function validate() {
     if (!state.rubric) throw new Error("The app is still loading. Please wait a moment.");
     if (state.submissionMode === "project" && !state.project.files.length) { $("project-file").focus(); throw new Error("Upload a code project before grading."); }
@@ -780,9 +796,9 @@
     if (state.assignmentReference.applied !== null && (!state.assignmentReference.applied.trim() || Array.from(state.assignmentReference.applied).length > MAX_REFERENCE_CHARS)) throw new Error("Review a shorter assignment reference before grading.");
     if (Array.from(state.gradingGuidance).length > 12000) { $("assignment-panel").open = $("guidance-panel").open = true; $("grading-guidance").focus(); throw new Error("Keep instructor grading guidance within 12,000 characters."); }
     if (!state.rubric.title.trim()) { $("rubric-title").focus(); throw new Error("Give your rubric a title before grading."); }
-    if (!state.rubric.criteria.length || state.rubric.criteria.length > 32) {
-      $("add-criterion").focus();
-      throw new Error("Your rubric must contain between 1 and 32 criteria.");
+    if (!state.rubric.criteria.length || state.rubric.criteria.length > MAX_CRITERIA) {
+      focusRubricAction();
+      throw new Error(`Your rubric must contain between 1 and ${MAX_CRITERIA} criteria.`);
     }
     const ids = new Set();
     for (const [index, criterion] of state.rubric.criteria.entries()) {
@@ -832,10 +848,13 @@
       title.type = "text";
       title.placeholder = "Criterion name";
       const max = node("span", "criterion-max", `${fmt(maxFor(criterion))} pts max`);
-      const remove = node("button", "icon-button", "×");
+      const remove = node("button", "icon-button remove-criterion", "×");
       remove.type = "button";
       remove.setAttribute("aria-label", `Remove criterion ${criterionIndex + 1}`);
-      remove.addEventListener("click", () => { state.rubric.criteria.splice(criterionIndex, 1); invalidate(); renderRubric(); $("add-criterion").focus(); });
+      remove.addEventListener("click", () => {
+        state.rubric.criteria.splice(criterionIndex, 1);
+        invalidate(); renderRubric(); focusRubricAction();
+      });
       title.addEventListener("input", () => { criterion.name = title.value; summaryName.textContent = criterion.name || "Untitled criterion"; invalidate(); });
       head.append(title, max, remove);
       const description = namedInput("textarea", "criterion-description", criterion.description, `Criterion ${criterionIndex + 1} description`);
@@ -876,7 +895,7 @@
       editor.append(card);
     });
     updateRubricMeta();
-    $("add-criterion").disabled = state.rubric.criteria.length >= 32;
+    $("add-criterion").disabled = state.rubric.criteria.length >= MAX_CRITERIA;
   }
 
   function modelSettings(settings) {
@@ -1378,6 +1397,8 @@
       return prepareVision(file);
     }
     if (kind === "submission") clearVision();
+    const importing = kind === "submission" ? new AbortController() : null;
+    state.documentImport = importing;
     announce("");
     setBusy(true);
     const originalRevision = state.revision;
@@ -1389,7 +1410,8 @@
       const form = new FormData();
       form.append("file", file);
       form.append("detect_visuals", String(detectVisuals));
-      const data = await api("/api/extract", { method: "POST", body: form }, 120000);
+      const data = await api("/api/extract", { method: "POST", body: form, signal: importing?.signal }, 120000);
+      if (importing?.signal.aborted || state.pageEpoch !== pageEpoch) return;
       if (state.revision !== originalRevision) throw new Error("Your workspace changed while the document was being read. Import it again when you are ready to replace the text.");
       if (kind === "submission") {
         $("submission-text").value = data.text || "";
@@ -1409,8 +1431,15 @@
         announce(`Imported ${file.name} into grading instructions. Define or update the scored criteria below.${data.warnings?.length ? ` ${data.warnings.join(" ")}` : ""}`);
         status("model-status", "");
       }
-    } catch (error) { if (state.pageEpoch === pageEpoch) { announce(error.message, true); status(kind === "submission" ? "grading-status" : "model-status", ""); } }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (state.pageEpoch === pageEpoch && !importing?.signal.aborted) {
+        announce(error.message, true);
+        status(kind === "submission" ? "grading-status" : "model-status", "");
+      }
+    } finally {
+      state.documentImport = null;
+      setBusy(false);
+    }
     // Reuse the same in-memory File, after text extraction has released its busy
     // state. A changed/cleared submission must never start a stale preview.
     if (detected.length && acceptedRevision === state.revision && pageEpoch === state.pageEpoch && (state.visionSettings.auto_detect ?? true)) {
@@ -1817,6 +1846,7 @@
   }
 
   function clearSubmission() {
+    state.documentImport?.abort();
     clearProject();
     clearVision();
     setCodeMode(false);
