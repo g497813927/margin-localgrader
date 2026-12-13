@@ -1,10 +1,11 @@
 """Local HTTP boundary. No documents or grades are persisted by the server."""
 import os
 import logging
+import asyncio
 from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 # No access, request, extraction, inference, or exception logging.
@@ -31,10 +32,11 @@ from starlette.concurrency import run_in_threadpool
 from .defaults import DEFAULT_GRADING_GUIDANCE, DEFAULT_RUBRIC
 from .extract import extract_document
 from . import providers
-from .schemas import StudentTestsRequest, CoverageReportRequest, LintRequest, AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
+from .schemas import AssignmentReferenceRequest, StudentTestsRequest, CoverageReportRequest, LintRequest, AutogradeRequest, CompareRequest, ExplanationRequest, ExplanationSettings, GradeRequest, ProbeRequest, Settings, VisionRequest, VisionSettings
 from . import autograde
 from . import code_projects
 from . import explanations
+from . import assignment_reference
 from . import vision
 from .visual_inputs import VisualInputError, prepare_visual
 from .visual_detection import detect_visuals as find_visuals
@@ -379,6 +381,37 @@ def compare(request: CompareRequest):
                 "warnings": ["Comparing models can reveal disagreement; it does not eliminate bias or establish correctness. Review the evidence and choose the final grade yourself."]}
     finally:
         MODEL_LOCK.release()
+
+
+@app.post("/api/assignment/prepare")
+async def prepare_assignment(request: AssignmentReferenceRequest, connection: Request):
+    # No submission, rubric, grade, or persistence is involved. Drafts must be
+    # reviewed and explicitly selected in the UI before they become context.
+    cancelled = threading.Event()
+
+    async def watch_disconnect():
+        while not cancelled.is_set():
+            if await connection.is_disconnected():
+                cancelled.set()
+                return
+            await asyncio.sleep(0.25)
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        return await run_in_threadpool(
+            assignment_reference.prepare_reference, request.assignment_details, request.model,
+            runtime_guard=require_stable_explanation_runtime, cancelled=cancelled.is_set)
+    except assignment_reference.ReferenceInputError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except explanations.Unavailable as exc:
+        raise HTTPException(503, str(exc)) from None
+    except Exception:
+        raise HTTPException(503, "The local reference could not be prepared. Your assignment and grades are unchanged.") from None
+    finally:
+        cancelled.set()
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
 
 
 @app.post("/api/explanation/check")

@@ -174,7 +174,7 @@ def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_t
     assert chat["model"] == "qwen38-27b:q4_k_m"
     assert chat["think"] is chat["stream"] is chat["truncate"] is chat["shift"] is False
     assert chat["keep_alive"] == 0
-    assert chat["options"] == {"num_ctx": 16384, "num_predict": 768, "temperature": 0}
+    assert chat["options"] == {"num_ctx": 32768, "num_predict": 768, "temperature": 0}
     assert chat["format"]["additionalProperties"] is False
     assert [message["role"] for message in chat["messages"]] == ["system", "user"]
     context = json.loads(chat["messages"][1]["content"])
@@ -466,7 +466,7 @@ def test_local_checkpoint_preflight_blocks_student_text(monkeypatch, case):
 
 @pytest.mark.parametrize("override", [
     {"done": False}, {"done_reason": "length"}, {"truncated": True}, {"model": "different-model"},
-    {"prompt_eval_count": 0}, {"prompt_eval_count": True}, {"prompt_eval_count": 16384},
+    {"prompt_eval_count": 0}, {"prompt_eval_count": True}, {"prompt_eval_count": 32768},
     {"message": {"content": "not json PRIVATE_OUTPUT_SENTINEL"}},
     {"message": {"content": "{}", "tool_calls": [{"name": "external_tool"}]}},
 ])
@@ -531,9 +531,72 @@ def test_explanation_uses_separate_lock_and_disabled_never_calls_ollama(monkeypa
     assert client.post("/api/explain", json=body).json()["status"] == "disabled"
 
 
-def test_large_complete_input_is_rejected_without_truncation_or_network(monkeypatch):
+def test_long_assignment_reaches_explanation_and_its_tail_is_authenticated(monkeypatch):
     data = comparison_payload()
-    data["text"] = "Complete evidence. " * 4000
+    data["assignment_details"] = "Video subtitles\n" + "Reference sentence.\n" * 1500 + "TRANSCRIPT_END"
+    assert len(data["assignment_details"]) > 20000
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch)
+    response = client.post("/api/explain", json=body)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    chat = seen[-1][1]
+    context = json.loads(chat["messages"][1]["content"])
+    assert context["instructor_context"]["assignment_details"] == data["assignment_details"]
+    assert context["submission_text"] == data["text"]
+    assert comparison == before
+    body["assignment_details"] += " altered tail"
+    no_ollama(monkeypatch)
+    assert client.post("/api/explain", json=body).json()["status"] == "ineligible"
+
+
+@pytest.mark.parametrize("model_context,expected", [(8192, 8192), (32768, 32768), (262144, 32768)])
+def test_explanation_context_fits_installed_model_with_a_32k_ceiling(monkeypatch, model_context, expected):
+    body, _ = issue_request(monkeypatch)
+    seen, _ = mock_ollama(monkeypatch, metadata={
+        "details": {"format": "gguf"}, "capabilities": ["completion"],
+        "model_info": {"qwen.context_length": model_context},
+    })
+    result = client.post("/api/explain", json=body)
+    assert result.json()["status"] == "ok"
+    assert seen[-1][1]["options"]["num_ctx"] == expected
+    assert seen[-1][1]["truncate"] is seen[-1][1]["shift"] is False
+
+
+def test_completion_only_checkpoint_uses_non_thinking_budget_despite_reasoning_model_name(monkeypatch):
+    body, comparison = issue_request(monkeypatch)
+    body["settings"] = {"model": "deepseek-r1:70b"}
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, model="deepseek-r1:70b", metadata={
+        "details": {"format": "gguf"}, "capabilities": ["completion"],
+        "model_info": {"qwen.context_length": 32768},
+    })
+    response = client.post("/api/explain", json=body)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    chat = seen[-1][1]
+    assert chat["think"] is False
+    assert chat["options"] == {"num_ctx": 32768, "num_predict": 768, "temperature": 0}
+    assert chat["stream"] is chat["truncate"] is chat["shift"] is False
+    assert "PRIVATE_THINKING_SENTINEL" not in response.text
+    assert comparison == before
+
+
+@pytest.mark.parametrize("capabilities", [["completion"], ["completion", "thinking"]])
+def test_shared_installed_model_helper_preserves_two_value_contract(monkeypatch, capabilities):
+    seen, _ = mock_ollama(monkeypatch, metadata={
+        "details": {"format": "gguf"}, "capabilities": capabilities,
+        "model_info": {"qwen.context_length": 131072},
+    })
+    with explanations.httpx.Client(trust_env=False, follow_redirects=False) as transport:
+        model, context_size = explanations._installed_model(transport, DEFAULT_EXPLANATION_MODEL)
+    assert (model, context_size) == (DEFAULT_EXPLANATION_MODEL, 32768)
+    assert [path for path, _ in seen] == ["/api/version", "/api/tags", "/api/show"]
+
+
+@pytest.mark.parametrize("long_field", ["text", "assignment_details"])
+def test_large_complete_input_is_rejected_without_truncation_or_network(monkeypatch, long_field):
+    data = comparison_payload()
+    data[long_field] = "Complete evidence. " * 7500
     for model in data["models"]: model["max_input_chars"] = 200000
     body, _ = issue_request(monkeypatch, data=data)
     no_ollama(monkeypatch)

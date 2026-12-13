@@ -392,7 +392,8 @@ def main():
     parser.add_argument("--llama-server", type=Path)
     parser.add_argument("--port", type=int, default=1236)
     parser.add_argument("--backend-port", type=int, default=1237)
-    parser.add_argument("--ctx-size", type=int, default=16384)
+    parser.add_argument("--ctx-size", type=int, default=32768,
+                        help="Complete-input token budget (256 to 65536); larger values need more memory.")
     parser.add_argument("--check-only", action="store_true", help="Verify local files without starting either server.")
     parser.add_argument("--_serve-wrapper", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -193,12 +193,22 @@ def test_startup_failure_stops_both_owned_processes_without_output_leaks(monkeyp
     with pytest.raises(SystemExit):
         runtime.main()
     assert len(children) == 2
+    assert all(command[command.index("--ctx-size") + 1] == "32768" for command, _ in invocations)
     assert fake_socket.bind.call_args_list == [call(("127.0.0.1", 1236)), call(("127.0.0.1", 1237))]
     assert fake_socket.setsockopt.call_args_list == [call(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)] * 2
     assert all(kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL for command, kwargs in invocations)
     assert all(child.terminate.call_count == 1 for child in children)
     captured = capsys.readouterr()
     assert "PRIVATE_STARTUP_DETAIL" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("size", ["255", "65537"])
+def test_cli_rejects_context_outside_local_bounds_before_loading(monkeypatch, size):
+    monkeypatch.setattr(runtime.sys, "argv", ["run_startlux.py", "--ctx-size", size])
+    monkeypatch.setattr(runtime, "verify_assets", lambda *_: pytest.fail("Invalid context must not inspect models"))
+    with pytest.raises(SystemExit) as error:
+        runtime.main()
+    assert error.value.code == 2
 
 
 def test_port_preflight_reuses_time_wait_after_closed_loopback_connection():

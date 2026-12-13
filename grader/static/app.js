@@ -5,6 +5,9 @@
   const activeRequests = new Set();
   const state = { rubric: null, assignmentDetails: "", gradingGuidance: "", models: [], catalog: [], services: [], runtimeTimer: null, runtimeBudget: 0, runtimeRequest: false, runtimeActions: new Set(), workspaceBusy: false, explanationSettings: null, explanations: [], explanationContext: null, explanationElements: new Map(), defaults: null, result: null, comparison: null, overrides: {}, revision: 0, pageEpoch: 0, busy: false, grading: false, initialized: false, expandedCriteria: new Set() };
   const DEFAULT_VISION_MODEL = "openbmb/minicpm-v4.7:1b";
+  const MAX_ASSIGNMENT_CHARS = 200000;
+  const MAX_REFERENCE_CHARS = 4000;
+  state.assignmentReference = { draft: "", applied: null, busy: false, epoch: 0, controller: null };
   state.visionSettings = { model: DEFAULT_VISION_MODEL, auto_detect: true, detailed_crops: true };
   state.vision = { file: null, prepared: null, analysis: null, detected: [], nativeImported: false, busy: false, epoch: 0, controller: null, added: false };
   state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
@@ -528,6 +531,93 @@
     finally { if (epoch === review.epoch && pageEpoch === state.pageEpoch) { review.busy = false; review.controller = null; renderAutogradeControls(); } }
   }
 
+  function updateAssignmentMeta() {
+    const length = Array.from($("assignment-details").value).length;
+    const overLimit = length > MAX_ASSIGNMENT_CHARS;
+    $("assignment-char-count").textContent = `${length.toLocaleString()} / ${MAX_ASSIGNMENT_CHARS.toLocaleString()} characters${overLimit ? " · over the limit" : ""}`;
+    $("assignment-char-count").classList.toggle("over-limit", overLimit);
+    $("assignment-details").setAttribute("aria-invalid", String(overLimit));
+    renderAssignmentReference();
+  }
+
+  const effectiveAssignmentDetails = () => state.assignmentReference.applied ?? state.assignmentDetails;
+
+  function renderAssignmentReference() {
+    const reference = state.assignmentReference;
+    const length = Array.from(reference.draft).length;
+    const unavailable = state.busy || state.vision.busy || !state.initialized;
+    const explaining = !!state.explanationContext?.inFlight.size;
+    $("prepare-assignment-reference").disabled = unavailable || explaining || reference.busy || reference.applied !== null || !state.assignmentDetails.trim();
+    $("cancel-assignment-reference").hidden = !reference.busy;
+    $("assignment-reference-draft").disabled = reference.busy;
+    $("apply-assignment-reference").disabled = unavailable || reference.busy || !reference.draft.trim() || length > MAX_REFERENCE_CHARS || reference.applied === reference.draft;
+    $("restore-assignment-source").disabled = unavailable || reference.busy || reference.applied === null;
+    $("assignment-reference-count").textContent = `${length.toLocaleString()} / ${MAX_REFERENCE_CHARS.toLocaleString()} characters`;
+    $("assignment-reference-count").classList.toggle("over-limit", length > MAX_REFERENCE_CHARS);
+    $("assignment-reference-draft").setAttribute("aria-invalid", String(length > MAX_REFERENCE_CHARS));
+    $("assignment-reference-model").textContent = `Uses local Ollama · ${state.explanationSettings?.model || "Select an installed explanation model in model settings"}. No downloads or cloud fallback.`;
+    $("assignment-reference-active").textContent = reference.applied === null
+      ? "Grading uses the full assignment above. A draft is not used until you apply it."
+      : `Grading uses your reviewed reference (${Array.from(reference.applied).length.toLocaleString()} characters). The full assignment is retained above.`;
+    $("assignment-reference-panel").setAttribute("aria-busy", String(reference.busy));
+  }
+
+  function cancelAssignmentReference() {
+    const reference = state.assignmentReference;
+    if (reference.busy) status("assignment-reference-status", "Preparation canceled. Any existing draft remains available for review.");
+    reference.epoch += 1;
+    reference.controller?.abort(); reference.controller = null; reference.busy = false;
+    renderAssignmentReference(); renderVisionControls();
+  }
+
+  function clearAssignmentReference() {
+    cancelAssignmentReference();
+    state.assignmentReference.draft = ""; state.assignmentReference.applied = null;
+    $("assignment-reference-draft").value = "";
+    status("assignment-reference-status", ""); renderAssignmentReference();
+  }
+
+  async function prepareAssignmentReference() {
+    const reference = state.assignmentReference;
+    if (state.busy || state.vision.busy || reference.busy || reference.applied !== null || state.explanationContext?.inFlight.size || !state.initialized) return;
+    const source = state.assignmentDetails, model = state.explanationSettings?.model;
+    if (!source.trim() || Array.from(source).length > MAX_ASSIGNMENT_CHARS) { status("assignment-reference-status", "Add assignment details within 200,000 characters first.", true); return; }
+    if (typeof model !== "string" || !model.trim()) { status("assignment-reference-status", "Choose an installed local Ollama model in the model settings first.", true); return; }
+    reference.epoch += 1; reference.busy = true; reference.controller = new AbortController();
+    const epoch = reference.epoch, pageEpoch = state.pageEpoch;
+    const current = () => epoch === reference.epoch && pageEpoch === state.pageEpoch && source === state.assignmentDetails && model === state.explanationSettings?.model;
+    renderAssignmentReference(); renderVisionControls();
+    const started = Date.now();
+    const progress = () => { if (current()) status("assignment-reference-status", `Preparing a shorter reference locally… ${Math.floor((Date.now() - started) / 1000)}s. Long transcripts are processed in sections. Review the draft before using it.`); };
+    progress(); const timer = setInterval(progress, 1000);
+    try {
+      const data = await api("/api/assignment/prepare", { ...jsonRequest({ assignment_details: source, model }), signal: reference.controller.signal });
+      if (!current()) return;
+      if (typeof data.reference !== "string" || !data.reference.trim() || Array.from(data.reference).length > MAX_REFERENCE_CHARS || typeof data.model !== "string" || !Number.isInteger(data.chunks) || data.chunks < 1 || !Number.isInteger(data.source_characters) || data.source_characters !== Array.from(source).length) throw new Error("The local server returned an invalid reference draft. Your assignment and scores are unchanged.");
+      reference.draft = data.reference; $("assignment-reference-draft").value = data.reference;
+      status("assignment-reference-status", `Draft ready from ${data.chunks} ${data.chunks === 1 ? "section" : "sections"}. Check requirements, facts, and qualifications against the original, then use the reviewed reference. Existing scores are unchanged.`);
+    } catch (error) { if (current()) status("assignment-reference-status", error.message, true); }
+    finally {
+      clearInterval(timer);
+      if (epoch === reference.epoch && pageEpoch === state.pageEpoch) { reference.busy = false; reference.controller = null; renderAssignmentReference(); renderVisionControls(); }
+    }
+  }
+
+  function applyAssignmentReference() {
+    const reference = state.assignmentReference;
+    if (state.busy || reference.busy || !reference.draft.trim() || Array.from(reference.draft).length > MAX_REFERENCE_CHARS) return;
+    cancelAssignmentReference(); reference.applied = reference.draft;
+    invalidate(); renderAssignmentReference();
+    status("assignment-reference-status", "Reviewed reference applied. Grade again to use it; the full assignment remains above.");
+  }
+
+  function restoreAssignmentSource() {
+    if (state.busy || state.assignmentReference.busy || state.assignmentReference.applied === null) return;
+    cancelAssignmentReference(); state.assignmentReference.applied = null;
+    invalidate(); renderAssignmentReference();
+    status("assignment-reference-status", "Full assignment restored for grading. Your reference draft is retained.");
+  }
+
   function updateTextMeta() {
     const text = $("submission-text").value;
     const length = Array.from(text).length;
@@ -545,6 +635,7 @@
     $("workspace").setAttribute("aria-busy", String(busy));
     if (state.project.loading) $("grade-button").disabled = true;
     renderVisionControls();
+    renderAssignmentReference();
     renderAutogradeControls();
     if (state.initialized) renderRuntimes();
   }
@@ -610,6 +701,8 @@
     validateModelSettings();
     if (!$("submission-text").value.trim()) { $("submission-text").focus(); throw new Error("Add a submission before grading."); }
     if (Array.from($("submission-text").value).length > 200000) { $("submission-text").focus(); throw new Error("Keep the submission within 200,000 characters. Text is never silently cut."); }
+    if (Array.from(state.assignmentDetails).length > MAX_ASSIGNMENT_CHARS) { $("assignment-details").focus(); throw new Error("Keep assignment details, including video transcripts or subtitles, within 200,000 characters. Your text has not been cut."); }
+    if (state.assignmentReference.applied !== null && (!state.assignmentReference.applied.trim() || Array.from(state.assignmentReference.applied).length > MAX_REFERENCE_CHARS)) throw new Error("Review a shorter assignment reference before grading.");
     if (Array.from(state.gradingGuidance).length > 12000) { $("grading-guidance").focus(); throw new Error("Keep instructor grading guidance within 12,000 characters."); }
     if (!state.rubric.title.trim()) { $("rubric-title").focus(); throw new Error("Give your rubric a title before grading."); }
     if (!state.rubric.criteria.length || state.rubric.criteria.length > 32) throw new Error("Your rubric must contain between 1 and 32 criteria.");
@@ -753,6 +846,7 @@
     const workspace = normalizeWorkspace(value);
     state.models = workspace.models;
     state.explanationSettings = workspace.explanation_settings;
+    cancelAssignmentReference();
     if (state.visionSettings.model !== workspace.vision_settings.model || state.visionSettings.detailed_crops !== workspace.vision_settings.detailed_crops) clearVisionAnalysis();
     state.visionSettings = workspace.vision_settings;
     invalidate(); renderSettings();
@@ -879,6 +973,7 @@
     $("ollama-explanation-field").hidden = provider === "apple_fm";
     $("apple-fm-fields").hidden = !supported || provider === "ollama";
     $("explanation-provider-summary").textContent = supported ? "Apple fm / Ollama · local only" : "Ollama · local only";
+    renderAssignmentReference();
   }
 
   function explanationModelLabel() {
@@ -983,7 +1078,7 @@
     const vision = state.vision;
     const unavailable = state.busy || !state.initialized;
     $("vision-file").disabled = unavailable;
-    $("vision-analyze").disabled = unavailable || vision.busy || !vision.prepared;
+    $("vision-analyze").disabled = unavailable || vision.busy || state.assignmentReference.busy || !vision.prepared;
     $("vision-clear").disabled = !vision.file && !vision.prepared && !vision.busy;
     $("vision-show-page").disabled = unavailable || vision.busy || !vision.file;
     $("vision-detected-select").disabled = unavailable || vision.busy || !vision.file;
@@ -991,8 +1086,9 @@
     $("vision-image-index").disabled = unavailable || vision.busy;
     $("vision-reviewed").disabled = vision.busy || !vision.analysis || vision.added;
     $("vision-append").disabled = unavailable || vision.busy || !vision.analysis || vision.added || !$("vision-reviewed").checked || ![visionNativeAppendText(), $("vision-transcription").value, $("vision-description").value].some((text) => text.trim());
-    $("grade-button").disabled = unavailable || vision.busy;
+    $("grade-button").disabled = unavailable || vision.busy || state.assignmentReference.busy;
     $("vision-panel").setAttribute("aria-busy", String(vision.busy));
+    renderAssignmentReference();
   }
 
   function clearVisionAnalysis() {
@@ -1114,7 +1210,7 @@
 
   async function analyzeVision() {
     const vision = state.vision;
-    if (state.busy || vision.busy || !vision.prepared || !state.initialized) return;
+    if (state.busy || vision.busy || state.assignmentReference.busy || !vision.prepared || !state.initialized) return;
     const model = state.visionSettings.model;
     const detailedCrops = state.visionSettings.detailed_crops ?? true;
     const transcribe = !visionUsesNativeText();
@@ -1351,7 +1447,7 @@
   }
 
   async function requestExplanation(record, context) {
-    if (!currentExplanation(context) || context.inFlight.has(record.criterion_id)) return;
+    if (!currentExplanation(context) || context.inFlight.has(record.criterion_id) || state.assignmentReference.busy) return;
     const { payload, comparison, settings } = context;
     const container = state.explanationElements.get(record.criterion_id);
     const receipt = comparison.comparison?.find((row) => row.id === record.criterion_id)?.comparison_receipt;
@@ -1361,6 +1457,7 @@
       return;
     }
     context.inFlight.add(record.criterion_id);
+    renderAssignmentReference();
     record.status = "pending";
     record.message = `${record.mode === "abstention" ? "The local explanation model is independently reviewing which rubric level fits after a model abstained." : record.mode === "disagreement" ? "The local explanation model is reviewing the disagreement and considering the existing rubric levels." : "The local explanation model is reviewing the shared below-full-credit rating."} This may take a while; you can continue your own review.`;
     if (container) renderExplanation(record, container);
@@ -1373,7 +1470,7 @@
     } catch (error) {
       if (!currentExplanation(context)) return;
       Object.assign(record, { status: "unavailable", message: error.message });
-    } finally { context.inFlight.delete(record.criterion_id); }
+    } finally { context.inFlight.delete(record.criterion_id); renderAssignmentReference(); }
     if (container) renderExplanation(record, container);
   }
 
@@ -1519,13 +1616,13 @@
   }
 
   async function grade() {
-    if (state.busy || state.vision.busy || state.project.loading) return;
+    if (state.busy || state.vision.busy || state.assignmentReference.busy || state.project.loading) return;
     announce("");
     try { validate(); } catch (error) { announce(error.message, true); return; }
     const revision = state.revision;
     const pageEpoch = state.pageEpoch;
     const models = currentModels();
-    const payload = { rubric: clone(state.rubric), assignment_details: state.assignmentDetails, grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_type: $("submission-code").checked ? "code" : "text", submission_name: $("submission-name").value.trim() || "Untitled submission" };
+    const payload = { rubric: clone(state.rubric), assignment_details: effectiveAssignmentDetails(), grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_type: $("submission-code").checked ? "code" : "text", submission_name: $("submission-name").value.trim() || "Untitled submission" };
     if (state.submissionMode === "project") { payload.project_files = clone(state.project.files); payload.text = renderProjectSource(state.project.files); }
     state.grading = true; setBusy(true);
     $("grade-button-label").textContent = "Comparing locally…";
@@ -1656,12 +1753,25 @@
       state.visionSettings.auto_detect = $("vision-auto-detect").checked;
       status("workspace-status", "Automatic image detection updated for document imports. Save the workspace explicitly to reuse this setting.");
     });
-    $("explanation-enabled").addEventListener("change", () => { state.explanationSettings.enabled = $("explanation-enabled").checked; invalidate(); });
-    $("explanation-model").addEventListener("input", () => { state.explanationSettings.model = $("explanation-model").value; invalidate(); });
+    $("explanation-enabled").addEventListener("change", () => { state.explanationSettings.enabled = $("explanation-enabled").checked; renderExplanationSettings(); invalidate(); });
+    $("explanation-model").addEventListener("input", () => { state.explanationSettings.model = $("explanation-model").value; cancelAssignmentReference(); invalidate(); });
     $("explanation-provider").addEventListener("change", () => { state.explanationSettings.provider = $("explanation-provider").value; status("apple-fm-status", ""); renderExplanationSettings(); invalidate(); });
     $("apple-fm-endpoint").addEventListener("input", () => { state.explanationSettings.apple_fm_endpoint = $("apple-fm-endpoint").value; status("apple-fm-status", ""); invalidate(); });
     $("check-apple-fm").addEventListener("click", checkAppleFm);
-    $("assignment-details").addEventListener("input", (event) => { state.assignmentDetails = event.target.value; invalidate(); });
+    $("assignment-details").addEventListener("input", (event) => { state.assignmentDetails = event.target.value; clearAssignmentReference(); updateAssignmentMeta(); invalidate(); });
+    $("prepare-assignment-reference").addEventListener("click", prepareAssignmentReference);
+    $("cancel-assignment-reference").addEventListener("click", () => { cancelAssignmentReference(); status("assignment-reference-status", "Stopped waiting for preparation. A running local section may finish; the original assignment, draft, and scores are unchanged."); });
+    $("apply-assignment-reference").addEventListener("click", applyAssignmentReference);
+    $("restore-assignment-source").addEventListener("click", restoreAssignmentSource);
+    $("assignment-reference-draft").addEventListener("input", (event) => {
+      const reference = state.assignmentReference;
+      cancelAssignmentReference(); reference.draft = event.target.value;
+      if (reference.applied !== null) {
+        reference.applied = null; invalidate();
+        status("assignment-reference-status", "Reference edited. Review and apply it again before grading; the full assignment is currently active.");
+      }
+      renderAssignmentReference();
+    });
     $("grading-guidance").addEventListener("input", (event) => { state.gradingGuidance = event.target.value; invalidate(); });
     $("rubric-title").addEventListener("input", (event) => { state.rubric.title = event.target.value; invalidate(); });
     $("rubric-instructions").addEventListener("input", (event) => { state.rubric.instructions = event.target.value; invalidate(); });
@@ -1727,6 +1837,8 @@
       state.explanationSettings = clone(state.defaults.explanationSettings);
       state.visionSettings = clone(state.defaults.visionSettings);
       state.assignmentDetails = ""; $("assignment-details").value = "";
+      clearAssignmentReference();
+      updateAssignmentMeta();
       state.gradingGuidance = ""; $("grading-guidance").value = "";
       clearSubmission(); renderRubric(); renderSettings();
       $("autograde-tests").value = ""; $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || ""; $("autograde-timeout").value = "15"; renderAutogradeControls();
@@ -1746,6 +1858,7 @@
     window.addEventListener("pagehide", () => {
       state.revision += 1;
       state.pageEpoch += 1;
+      state.assignmentDetails = ""; $("assignment-details").value = ""; clearAssignmentReference();
       clearProject();
       clearVision();
       stopRuntimePolling();
@@ -1757,7 +1870,7 @@
       $("results-content").replaceChildren(); $("results-content").hidden = true; $("result-actions").hidden = true; $("results-empty").hidden = false;
       showWarnings("extraction-warnings", []); announce(""); status("grading-status", ""); status("model-status", ""); status("workspace-status", ""); status("runtime-status", "");
     });
-    window.addEventListener("pageshow", (event) => { if (event.persisted) { $("results-empty").hidden = false; $("results-content").hidden = true; $("result-actions").hidden = true; updateTextMeta(); status("grading-status", ""); } });
+    window.addEventListener("pageshow", (event) => { if (event.persisted) { $("results-empty").hidden = false; $("results-content").hidden = true; $("result-actions").hidden = true; updateTextMeta(); updateAssignmentMeta(); status("grading-status", ""); } });
   }
 
   async function init() {
@@ -1765,6 +1878,7 @@
     // Disable browser autofill for text that can contain student data.
     for (const input of document.querySelectorAll("input,textarea")) input.setAttribute("autocomplete", "off");
     $("submission-text").value = ""; $("submission-name").value = ""; $("assignment-details").value = ""; $("grading-guidance").value = "";
+    state.assignmentDetails = ""; clearAssignmentReference(); updateAssignmentMeta();
     $("autograde-tests").value = ""; $("autograde-filename").value = ""; $("autograde-timeout").value = "15";
     clearProject(); setCodeMode(false); renderSubmissionMode();
     clearVision();

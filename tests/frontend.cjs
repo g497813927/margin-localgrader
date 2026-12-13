@@ -230,6 +230,8 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.deepEqual(JSON.parse(JSON.stringify(test.state.rubric)),blank);
     assert.deepEqual(JSON.parse(JSON.stringify(test.normalizeRubric({criteria:[]}))),blank,'Missing titles stay blank too');
     for(const id of ['rubric-title','rubric-instructions','assignment-details','grading-guidance','submission-text']) assert.equal(get(id).value,'',id+' starts blank');
+    assert.equal(get('assignment-char-count').textContent,'0 / 200,000 characters');
+    assert.equal(get('assignment-details').getAttribute('aria-invalid'),'false');
     assert.equal(test.state.gradingGuidance,'');assert.equal(get('rubric-empty').hidden,false);assert.equal(get('criteria-editor').children.length,0);assert.equal(get('rubric-total').textContent,'0 points');
     get('submission-text').value='A synthetic response to a user-defined task.';
     const initialRequests=requests.length;await test.grade();assert.equal(requests.length,initialRequests,'An empty rubric sends no grading request');assert.match(get('global-status').textContent,/Give your rubric a title/);
@@ -297,6 +299,7 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(test.state.models.length,4);assert.equal(test.state.models[2].settings.model,'startlux-test');assert.equal(test.state.models[3].settings.model,'d3-test');
     assert.equal(test.state.explanationSettings.model,'qwen38-27b:q4_k_m');
     assert.equal(test.state.gradingGuidance,'');assert.equal(test.state.assignmentDetails,'');assert.equal(test.state.result,null);
+    assert.equal(get('assignment-char-count').textContent,'0 / 200,000 characters');
     assert.equal(requests.length,3,'Reset never overwrites the saved file');
     assert.throws(()=>test.exportResult(),/Compare a submission/);
   }
@@ -334,6 +337,119 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(pending().url,'/api/runtimes');respond(pending(),{services:[...services.slice(0,-1),running]});await tick();test.stopRuntimePolling();
     assert.equal(test.state.services.at(-1).ready,true);assert.equal(get('stop-runtime-vega').disabled,false);
     assert.equal(get('start-runtime-vega').disabled,true);
+  }
+
+  // Long assignment transcripts are preserved; the UI uses Unicode character
+  // counts to match the server rather than UTF-16 code units or HTML maxlength.
+  {
+    const {test,get,pending,requests}=setup();test.bindEvents();
+    const field=get('assignment-details');
+    const enter=value=>{field.value=value;field.listeners.get('input')({target:field});};
+    const transcript='00:00:01.000 --> 00:00:06.000\nSynthetic reference 😀\n'.repeat(600)+'TRANSCRIPT_END';
+    enter(transcript);get('submission-text').value='Synthetic response.';
+    assert.equal(get('assignment-char-count').textContent,`${Array.from(transcript).length.toLocaleString()} / 200,000 characters`);
+    assert.ok(Array.from(transcript).length>20000);
+    const grading=test.grade();
+    assert.equal(JSON.parse(pending().options.body).assignment_details,transcript,'Grade sends the entire transcript unchanged');
+    respond(pending(),{results:[{ok:false,label:'A',error:'Synthetic unavailable'},{ok:false,label:'B',error:'Synthetic unavailable'}],comparison:[]});
+    await grading;
+    test.clearSubmission();
+    assert.equal(field.value,transcript);assert.equal(test.state.assignmentDetails,transcript,'Next student retains the assignment');
+    get('submission-text').value='Synthetic response.';
+    enter('😀'.repeat(200000));
+    assert.equal(get('assignment-char-count').textContent,'200,000 / 200,000 characters');
+    assert.equal(field.getAttribute('aria-invalid'),'false');
+    assert.doesNotThrow(()=>test.validate(),'Astral characters count once, matching Python');
+    enter(field.value+'x');
+    assert.equal(get('assignment-char-count').textContent,'200,001 / 200,000 characters · over the limit');
+    assert.equal(field.getAttribute('aria-invalid'),'true');
+    let focused=false;field.focus=()=>{focused=true;};
+    const before=requests.length;await test.grade();
+    assert.equal(requests.length,before,'Oversized assignment is blocked before any request');
+    assert.equal(Array.from(field.value).length,200001,'Pasting never silently cuts the text');
+    assert.equal(focused,true);assert.match(get('global-status').textContent,/assignment details.*200,000 characters/i);
+    const html=fs.readFileSync(require('node:path').join(__dirname,'../grader/static/index.html'),'utf8');
+    const textarea=html.match(/<textarea id="assignment-details"[^>]*>/)[0];
+    assert.doesNotMatch(textarea,/maxlength/i,'HTML must not cut pasted transcripts');
+    assert.match(textarea,/aria-describedby="assignment-char-count assignment-help"/);
+  }
+
+  // Preparing a draft never changes the active assignment or previous scores.
+  // Only an explicit reviewed-reference action changes the next grading input.
+  {
+    const {test,get,pending,requests,result}=setup();test.bindEvents();
+    const source='Synthetic transcript with requirements.\n'.repeat(700)+'END';
+    get('assignment-details').value=source;get('assignment-details').listeners.get('input')({target:get('assignment-details')});
+    test.state.explanationSettings.provider='apple_fm';
+    test.state.result=result;test.state.overrides={c:{points:7,note:'keep'}};
+    const before=JSON.stringify([test.state.result,test.state.overrides]);
+    const preparing=get('prepare-assignment-reference').click();
+    assert.equal(pending().url,'/api/assignment/prepare');
+    assert.deepEqual(JSON.parse(pending().options.body),{assignment_details:source,model:'qwen38-27b:q4_k_m'});
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before);
+    get('submission-text').value='Synthetic response.';await test.grade();assert.equal(requests.length,1,'Preparing excludes a new grading request');
+    const reference='Summarize the mechanism and its impact. Preserve the explicit requirements.';
+    respond(pending(),{reference,model:'qwen38-27b:q4_k_m',source_characters:Array.from(source).length,chunks:4});await preparing;
+    assert.equal(get('assignment-details').value,source);assert.equal(test.state.assignmentDetails,source);
+    assert.equal(get('assignment-reference-draft').value,reference);assert.equal(test.state.assignmentReference.applied,null);
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before,'Generated draft leaves scores untouched');
+    const edited=reference+' Include a relevant example.';
+    get('assignment-reference-draft').value=edited;get('assignment-reference-draft').listeners.get('input')({target:get('assignment-reference-draft')});
+    assert.equal(JSON.stringify([test.state.result,test.state.overrides]),before,'Unapplied draft editing leaves scores untouched');
+    get('apply-assignment-reference').click();
+    assert.equal(test.state.assignmentReference.applied,edited);assert.equal(test.state.result,null);
+    assert.match(get('assignment-reference-active').textContent,/Grading uses your reviewed reference/);
+    const grading=test.grade();assert.equal(JSON.parse(pending().options.body).assignment_details,edited);
+    respond(pending(),{results:[{ok:false,label:'A',error:'Synthetic unavailable'},{ok:false,label:'B',error:'Synthetic unavailable'}],comparison:[]});await grading;
+    test.clearSubmission();assert.equal(test.state.assignmentReference.applied,edited);assert.equal(test.state.assignmentDetails,source);
+    assert.equal(JSON.stringify(test.workspaceSnapshot()).includes(source),false,'Source stays out of saved settings');
+    assert.equal(JSON.stringify(test.workspaceSnapshot()).includes(edited),false,'Draft stays out of saved settings');
+    get('restore-assignment-source').click();assert.equal(test.state.assignmentReference.applied,null);assert.equal(get('assignment-reference-draft').value,edited);
+    get('submission-text').value='Another synthetic response.';
+    const restored=test.grade();assert.equal(JSON.parse(pending().options.body).assignment_details,source);
+    respond(pending(),{results:[{ok:false,label:'A',error:'Synthetic unavailable'},{ok:false,label:'B',error:'Synthetic unavailable'}],comparison:[]});await restored;
+    get('apply-assignment-reference').click();test.state.result=result;
+    get('assignment-reference-draft').value='Revised reference.';get('assignment-reference-draft').listeners.get('input')({target:get('assignment-reference-draft')});
+    assert.equal(test.state.assignmentReference.applied,null);assert.equal(test.state.result,null,'Editing an applied reference invalidates its scores');
+  }
+
+  for (const change of ['cancel','source','model','draft','pagehide']) {
+    const {test,get,pending,result,windowEvents}=setup();test.bindEvents();
+    const source='Full synthetic source.';
+    get('assignment-details').value=source;get('assignment-details').listeners.get('input')({target:get('assignment-details')});
+    const preparing=get('prepare-assignment-reference').click(), request=pending();
+    test.state.result=result;
+    if(change==='cancel')get('cancel-assignment-reference').click();
+    if(change==='source'){get('assignment-details').value='New source';get('assignment-details').listeners.get('input')({target:get('assignment-details')});}
+    if(change==='model'){get('explanation-model').value='other-local';get('explanation-model').listeners.get('input')();}
+    if(change==='draft'){get('assignment-reference-draft').value='Manually written draft';get('assignment-reference-draft').listeners.get('input')({target:get('assignment-reference-draft')});}
+    if(change==='pagehide')windowEvents.get('pagehide')();
+    assert.equal(request.options.signal.aborted,true,change+' aborts preparation');
+    respond(request,{reference:'STALE_DRAFT',model:'qwen38-27b:q4_k_m',source_characters:source.length,chunks:1});await preparing;
+    assert.notEqual(get('assignment-reference-draft').value,'STALE_DRAFT',change+' prevents late draft replacement');
+    assert.equal(test.state.assignmentReference.busy,false);
+    if(change==='cancel'||change==='draft')assert.equal(test.state.result,result,'Canceling or editing an unapplied draft keeps results');
+    if(change==='pagehide'){assert.equal(test.state.assignmentDetails,'');assert.equal(get('assignment-details').value,'');assert.equal(test.state.assignmentReference.draft,'');assert.equal(test.state.assignmentReference.applied,null);}
+  }
+
+  for (const malformed of [{reference:''},{reference:'x'.repeat(4001)},{source_characters:999},{chunks:0}]) {
+    const {test,get,pending,result}=setup();test.bindEvents();
+    const source='Synthetic source';test.state.assignmentDetails=source;get('assignment-details').value=source;
+    test.state.result=result;
+    const preparing=get('prepare-assignment-reference').click();
+    respond(pending(),{reference:'Possible draft',model:'qwen38-27b:q4_k_m',source_characters:source.length,chunks:1,...malformed});await preparing;
+    assert.match(get('assignment-reference-status').textContent,/invalid reference draft/);
+    assert.equal(test.state.result,result);assert.equal(test.state.assignmentReference.applied,null);assert.equal(get('assignment-details').value,source);
+  }
+
+  {
+    const {test,get}=setup();test.bindEvents();
+    get('assignment-reference-draft').value='😀'.repeat(4000);get('assignment-reference-draft').listeners.get('input')({target:get('assignment-reference-draft')});
+    assert.equal(get('assignment-reference-count').textContent,'4,000 / 4,000 characters');get('apply-assignment-reference').click();
+    assert.equal(Array.from(test.state.assignmentReference.applied).length,4000);
+    get('assignment-reference-draft').value+='x';get('assignment-reference-draft').listeners.get('input')({target:get('assignment-reference-draft')});
+    get('apply-assignment-reference').click();assert.equal(test.state.assignmentReference.applied,null);assert.equal(get('assignment-reference-draft').getAttribute('aria-invalid'),'true');
+    assert.equal(get('assignment-reference-draft').value.length,8001,'Oversized drafts are retained for editing');
   }
 
   {

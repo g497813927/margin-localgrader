@@ -25,9 +25,9 @@ from .schemas import ExplanationDecision, ExplanationRequest, StrictModel, model
 
 OLLAMA_ENDPOINT = "http://127.0.0.1:11435"
 RECEIPT_TTL = 3600
-MAX_CONTEXT = 16384
+MAX_CONTEXT = 32768
 MAX_OUTPUT_TOKENS = 768
-MAX_PROMPT_BYTES = 64000
+MAX_PROMPT_BYTES = 128000
 _RECEIPT_KEY = secrets.token_bytes(32)
 _LOCK = threading.Lock()
 

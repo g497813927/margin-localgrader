@@ -11,15 +11,26 @@ import subprocess
 
 from setup_clef import FILENAME, ROOT, verify_model
 
+# llama.cpp's Clef head pads question/option spans to the complete batch size
+# and materializes quadratic matrices, even with backbone flash attention.
+# Keep this launcher bounded despite the model's larger positional capacity;
+# 32K batches can exhaust laptop unified memory.
+DEFAULT_CONTEXT = 16384
+MAX_CONTEXT = 16384
 
-def main() -> None:
+
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/clef-flash")
     parser.add_argument("--llama-server", type=Path, help="Path to an installed llama-server binary (tested with v0.6.0).")
     parser.add_argument("--port", type=int, default=1235)
-    args = parser.parse_args()
+    parser.add_argument("--ctx-size", type=int, default=DEFAULT_CONTEXT,
+                        help="Complete-input token budget (256 to 16384); larger values need more memory.")
+    args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
         parser.error("Choose a local port between 1024 and 65535.")
+    if not 256 <= args.ctx_size <= MAX_CONTEXT:
+        parser.error("Choose a context size between 256 and 16384 tokens. Larger Clef physical batches can exhaust local memory.")
     binary = str(args.llama_server.expanduser()) if args.llama_server else shutil.which("llama-server")
     if not binary:
         binary = next((str(path) for path in (Path("/opt/homebrew/bin/llama-server"), Path("/usr/local/bin/llama-server")) if path.is_file()), None)
@@ -46,7 +57,10 @@ def main() -> None:
     command = [
         binary, "--model", str(model), "--alias", "clef-flash", "--host", "127.0.0.1", "--port", str(args.port),
         "--offline", "--log-disable", "--no-webui", "--no-slots", "--cors-origins", "http://127.0.0.1",
-        "--ctx-size", "8192", "--batch-size", "8192", "--ubatch-size", "8192", "--parallel", "1",
+        # Clef's decision head reads the whole input in one physical batch. Keeping
+        # both batch budgets aligned prevents a smaller hidden 8192-token limit.
+        "--ctx-size", str(args.ctx_size), "--batch-size", str(args.ctx_size),
+        "--ubatch-size", str(args.ctx_size), "--parallel", "1",
         "--no-context-shift", "--cache-ram", "0", "--no-cache-idle-slots",
     ]
     print(f"Starting local Clef-Flash at http://127.0.0.1:{args.port}/v1/systemone", flush=True)
