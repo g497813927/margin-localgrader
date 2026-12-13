@@ -4,6 +4,7 @@ import errno
 import importlib.util
 import json
 import math
+import os
 import socket
 from pathlib import Path
 import subprocess
@@ -195,7 +196,8 @@ def test_startup_failure_stops_both_owned_processes_without_output_leaks(monkeyp
     assert len(children) == 2
     assert all(command[command.index("--ctx-size") + 1] == "32768" for command, _ in invocations)
     assert fake_socket.bind.call_args_list == [call(("127.0.0.1", 1236)), call(("127.0.0.1", 1237))]
-    assert fake_socket.setsockopt.call_args_list == [call(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)] * 2
+    option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+    assert fake_socket.setsockopt.call_args_list == [call(socket.SOL_SOCKET, option, 1)] * 2
     assert all(kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL for command, kwargs in invocations)
     assert all(child.terminate.call_count == 1 for child in children)
     captured = capsys.readouterr()
@@ -223,10 +225,12 @@ def test_port_preflight_reuses_time_wait_after_closed_loopback_connection():
                 accepted.settimeout(1)
                 accepted.shutdown(socket.SHUT_WR)  # Server actively closes first.
                 assert client.recv(1) == b""
-    with socket.socket() as plain:
-        with pytest.raises(OSError) as raised:
-            plain.bind(address)
-    assert raised.value.errno == errno.EADDRINUSE
+    # Windows can rebind the closed port without a reuse option.
+    if os.name != "nt":
+        with socket.socket() as plain:
+            with pytest.raises(OSError) as raised:
+                plain.bind(address)
+        assert raised.value.errno == errno.EADDRINUSE
     runtime.check_port(address[1])
 
 
@@ -237,7 +241,10 @@ def test_port_preflight_still_rejects_an_active_listener():
         listener.listen(1)
         with pytest.raises(OSError) as raised:
             runtime.check_port(listener.getsockname()[1])
-    assert raised.value.errno == errno.EADDRINUSE
+    if os.name == "nt":
+        assert raised.value.winerror in (10013, 10048)  # WSAEACCES or WSAEADDRINUSE
+    else:
+        assert raised.value.errno == errno.EADDRINUSE
 
 
 PUBLISHER = runtime.ROOT / "models/startlux-decision-4b-q8"
