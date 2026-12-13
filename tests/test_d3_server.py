@@ -95,7 +95,21 @@ class D3BoundaryTests(unittest.TestCase):
         response = self.client.post("/v1/systemone", content=b"x" * (run_d3.MAX_BODY_BYTES + 1),
                                     headers={"content-type": "application/json"})
         self.assertEqual(response.status_code, 413)
+        self.assertIn("serialized grading request exceeds", response.json()["error"])
         self.assertEqual(self.model.prepare_calls, 0)
+
+    def test_assignment_and_submission_share_the_wire_limit_not_a_single_field_limit(self):
+        state = json.dumps({
+            "instructor_context": {"assignment_details": "a" * 200_000, "rubric_title": "Lab"},
+            "submission_text": "b" * 200_000,
+        })
+        body = {**PAYLOAD, "state": state}
+        self.assertEqual(self.post(body).status_code, 200)
+        self.model.sequence_length = 257
+        overflow = self.post(body)
+        self.assertEqual(overflow.status_code, 422)
+        self.assertIn("complete-input token limit", overflow.json()["error"])
+        self.assertEqual(self.model.run_calls, 1)
 
     def test_context_overflow_is_rejected_before_any_forward_pass(self):
         self.model.prepare_errors = {"quality": {"error": "max_length_exceeded",
