@@ -431,7 +431,7 @@ def test_windows_start_uses_owned_process_group_without_posix_session(harness, m
     eventually(lambda: snapshot(manager, "ollama")["state"] == "stopped")
 
 
-@pytest.mark.parametrize("version", ["0.40.3", "0.40.5", "0.40.19"])
+@pytest.mark.parametrize("version", ["0.40.3", "0.40.5", "0.40.19", "0.40.22"])
 def test_health_accepts_reviewed_ollama_patch_version(monkeypatch, version):
     def response(request):
         key = (request.url.port, request.url.path)

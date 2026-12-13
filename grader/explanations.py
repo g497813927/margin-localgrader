@@ -294,7 +294,9 @@ def _ollama_content(request, messages, output_schema, *, locating=False):
         # the final assessment. Disabling reasoning can misclassify concise
         # evidence even when the prompt explicitly credits accurate paraphrases.
         reasoning = supports_thinking and not locating
-        think = reasoning
+        # This Qwen 4 checkpoint can exhaust the entire output budget at its
+        # default effort. Keep reasoning enabled for the advisory judgment only.
+        think = "low" if reasoning and model.casefold() == "qwen4:35b-a3b-q4_k_m" else reasoning
         output_tokens = MAX_REASONING_OUTPUT_TOKENS if reasoning else MAX_OUTPUT_TOKENS
         if locating:
             output_tokens = 160

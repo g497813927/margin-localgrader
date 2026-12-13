@@ -154,6 +154,35 @@ def test_explicit_installed_model_selection_is_not_replaced_by_new_default(monke
     assert comparison == before
 
 
+@pytest.mark.parametrize("model,thinking,effort", [
+    ("qwen4:35b-a3b-q4_K_M", True, "low"),
+    ("qwen4:35b-a3b-q4_k_m", False, False),
+    ("qwen4:35b-a3b-q4_K_M-custom", True, True),
+    ("qwen38-27b:q4_k_m", True, True),
+])
+def test_qwen4_effort_is_scoped_to_the_advisory_call(monkeypatch, model, thinking, effort):
+    data = comparison_payload()
+    data["assignment_details"] = "Reference passage. " * 700 + "Last sentence."
+    body, comparison = issue_request(monkeypatch, data=data)
+    body["settings"] = {"enabled": True, "provider": "ollama", "model": model}
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, version="0.40.22", model=model, metadata={
+        "details": {"format": "gguf"},
+        "capabilities": ["completion", "thinking"] if thinking else ["completion"],
+        "model_info": {"llama.context_length": 32768},
+    })
+    response = client.post("/api/explain", json=body)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    assert response.json()["advisory_only"] is True and comparison == before
+    lookup, review = [payload for path, payload in seen if path == "/api/chat"]
+    assert lookup["think"] is False and lookup["options"]["num_predict"] == 160
+    assert review["think"] == effort
+    assert review["options"]["num_predict"] == (4096 if thinking else 768)
+    assert json.loads(review["messages"][1]["content"])["instructor_context"]["assignment_details"] == data["assignment_details"]
+    for call in (lookup, review):
+        assert call["keep_alive"] == 0 and call["truncate"] is call["shift"] is False
+
+
 @pytest.mark.parametrize("best_fit_id,verdict", [("some", "agree"), ("full", "disagree"), ("none", "disagree"), (None, "uncertain")])
 def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_text(monkeypatch, best_fit_id, verdict):
     body, original = issue_request(monkeypatch)

@@ -241,7 +241,7 @@ def import_candidate(candidate, *, client=None):
     try:
         runtime_version = metadata(client, "GET", "/api/version").get("version")
         if runtime_version not in REVIEWED_VERSIONS:
-            raise ImportError("The dedicated endpoint must run a reviewed Ollama version (0.40.3, 0.40.5, or 0.40.19).")
+            raise ImportError(f"The dedicated endpoint must run a reviewed Ollama version ({', '.join(REVIEWED_VERSIONS)}).")
         cloud = metadata(client, "GET", "/api/status").get("cloud", {})
         if cloud.get("disabled") is not True or cloud.get("source") not in ("env", "both"):
             raise ImportError("The dedicated daemon must explicitly use OLLAMA_NO_CLOUD=1.")
