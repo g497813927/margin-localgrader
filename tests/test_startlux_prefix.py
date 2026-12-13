@@ -116,6 +116,26 @@ def test_prefix_auto_mode_falls_back_to_legacy_before_serving(monkeypatch, tmp_p
     assert "--_serve-wrapper" in children[1] and "--_native-library" not in children[1]
 
 
+def test_auto_fallback_checks_both_ports_before_starting_children(monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime.sys, "argv", ["run_startlux.py", "--auto-prefix-cache", "--model-dir", str(tmp_path)])
+    ports = []
+
+    def check_port(port):
+        ports.append(port)
+        if port == 1237:
+            raise OSError("occupied")
+
+    monkeypatch.setattr(runtime, "check_port", check_port)
+    monkeypatch.setattr(runtime, "verify_assets", lambda root: None)
+    monkeypatch.setattr(native, "build_library", Mock(side_effect=RuntimeError("No development files")))
+    monkeypatch.setattr(runtime.subprocess, "run", Mock(return_value=SimpleNamespace(stdout="version: 1.1.0", stderr="")))
+    monkeypatch.setattr(runtime.subprocess, "Popen", Mock(side_effect=AssertionError("No service should start")))
+    with pytest.raises(SystemExit):
+        runtime.main()
+    assert ports == [1236, 1236, 1237]
+    runtime.subprocess.Popen.assert_not_called()
+
+
 def test_worker_must_decode_before_advertising_readiness(monkeypatch):
     process = Mock()
     monkeypatch.setattr(native.subprocess, "Popen", Mock(return_value=process))

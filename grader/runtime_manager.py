@@ -126,13 +126,11 @@ def _sole_model(value, name):
 def _probe(runtime_id):
     """Return only absent, ready, occupied, or unknown; never native metadata."""
     spec = SPECS[runtime_id]
-    states = [_port_state(port) for port in spec.ports]
-    if all(state == "absent" for state in states):
-        return "absent"
-    if "unknown" in states:
-        return "unknown"
-    if "absent" in states and not (runtime_id == "startlux" and states[0] == "occupied"):
-        return "occupied"
+    # The native StartLux wrapper only needs its primary port. The launcher
+    # checks both ports before starting the two-process fallback.
+    primary = _port_state(spec.ports[0])
+    if primary != "occupied":
+        return primary
     try:
         with httpx.Client(trust_env=False, follow_redirects=False,
                           timeout=httpx.Timeout(HEALTH_TIMEOUT), limits=httpx.Limits(max_connections=1)) as client:
@@ -145,7 +143,8 @@ def _probe(runtime_id):
                 if health.get("prefix_cache") == "startlux-prefix-v1":
                     valid = valid and health.get("revision") == "c08b2c12095f8e743a2d90e02963485d65b379a5"
                 else:
-                    valid = (valid and states[1] == "occupied" and _metadata(client, 1237, "/health").get("status") == "ok"
+                    valid = (valid and _port_state(spec.ports[1]) == "occupied"
+                             and _metadata(client, 1237, "/health").get("status") == "ok"
                              and _sole_model(_metadata(client, 1237, "/v1/models"), "startlux-decision-4b-q8"))
             elif runtime_id == "d3":
                 health = _metadata(client, 1238, "/health")
