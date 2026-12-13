@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .quote_evidence import constrain_evidence
+
 FM = "/usr/bin/fm"
 DEFAULT_ENDPOINT = "http://127.0.0.1:1976"
 MODEL_NAME = "Apple Foundation Models · system (local)"
@@ -25,6 +27,10 @@ MAX_OUTPUT_BYTES = 256000
 
 class Unavailable(RuntimeError):
     pass
+
+
+class InputBudgetExceeded(Unavailable):
+    """Verified complete input is too large; no generation was attempted."""
 
 
 def validate_endpoint(value):
@@ -143,16 +149,7 @@ def _response_schema(schema, submission_text):
     if evidence is not None:
         if submission_text is None:
             raise Unavailable("The original evidence is required for an Apple explanation.")
-        # Guided generation may paraphrase free-form quotes. Restrict this
-        # field to exact source sentences; the full submission remains in the
-        # prompt. Long sentences are not cut into potentially misleading quotes.
-        quotes = list(dict.fromkeys(part.strip() for part in
-            re.findall(r"\S.*?(?:[.!?](?=\s|$)|\n|$)", submission_text, re.DOTALL)
-            if 0 < len(part.strip()) <= 800))
-        if quotes:
-            evidence["items"] = {"type": "string", "enum": quotes}
-        else:
-            evidence["maxItems"] = 0
+        result = constrain_evidence(result, submission_text)
     return result
 
 
@@ -167,7 +164,7 @@ def generate(messages, schema, *, endpoint=DEFAULT_ENDPOINT, submission_text=Non
     if code or not count.strip().isdigit() or int(count.strip()) <= 0:
         raise Unavailable("Could not verify the complete Apple fm input length. Nothing was truncated.")
     if int(count.strip()) > MAX_INPUT_TOKENS:
-        raise Unavailable("This explanation exceeds Apple's local input budget. Select local Ollama for this submission; no text was truncated and scores are unchanged.")
+        raise InputBudgetExceeded("This explanation exceeds Apple's local input budget. Select local Ollama for this submission; no text was truncated and scores are unchanged.")
     with _client() as client:
         _verify_server(client, endpoint)
         output = _json(client, endpoint, "POST", "/v1/chat/completions", limit=MAX_OUTPUT_BYTES, body={

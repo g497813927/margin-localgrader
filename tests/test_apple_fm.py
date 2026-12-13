@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from grader import apple_fm, explanations
 from grader.schemas import ExplanationRequest, ExplanationSettings
-from tests.test_explanations import client, issue_request
+from tests.test_explanations import client, comparison_payload, issue_request
 
 HTTP_CLIENT = httpx.Client
 MESSAGES = [{"role": "system", "content": "Explain only."},
@@ -150,12 +150,22 @@ def test_server_or_model_mismatch_prevents_generation(local_cli, monkeypatch, he
     assert all(path != "/v1/chat/completions" for path, _ in seen)
 
 
-@pytest.mark.parametrize("count", ["6001", "", "-1", "0", "not a count"])
-def test_oversized_or_unknown_count_never_sends_text_to_server(local_cli, monkeypatch, count):
+@pytest.mark.parametrize("count", ["", "-1", "0", "not a count"])
+def test_unknown_count_never_sends_text_to_server(local_cli, monkeypatch, count):
     original = apple_fm._cli
     monkeypatch.setattr(apple_fm, "_cli", lambda args, **kw: (0, count) if args[0] == "count-tokens" else original(args, **kw))
     monkeypatch.setattr(apple_fm, "_client", lambda: pytest.fail("No inference after invalid token budget"))
-    with pytest.raises(apple_fm.Unavailable):
+    with pytest.raises(apple_fm.Unavailable) as error:
+        apple_fm.generate(MESSAGES, SCHEMA)
+    assert not isinstance(error.value, apple_fm.InputBudgetExceeded)
+
+
+def test_verified_overflow_has_distinct_error_before_server_use(local_cli, monkeypatch):
+    original = apple_fm._cli
+    monkeypatch.setattr(apple_fm, "_cli", lambda args, **kw:
+        (0, str(apple_fm.MAX_INPUT_TOKENS + 1)) if args[0] == "count-tokens" else original(args, **kw))
+    monkeypatch.setattr(apple_fm, "_client", lambda: pytest.fail("No inference after verified overflow"))
+    with pytest.raises(apple_fm.InputBudgetExceeded):
         apple_fm.generate(MESSAGES, SCHEMA)
 
 
@@ -175,8 +185,14 @@ def test_http_errors_are_bounded_and_do_not_echo(local_cli, monkeypatch, raw, ht
 
 
 @pytest.mark.parametrize("provider", ["auto", "apple_fm"])
-def test_explanation_uses_fm_and_keeps_every_original_score(local_cli, monkeypatch, provider):
-    body, comparison = issue_request(monkeypatch, selections=["full", "some", "full", "some"])
+@pytest.mark.parametrize("guidance", [
+    "Accept equivalent explanations; minor stylistic issues do not reduce credit.",
+    "Require exact terminology specified in the criterion; near synonyms do not meet that requirement.",
+])
+def test_explanation_uses_fm_and_keeps_every_original_score(local_cli, monkeypatch, provider, guidance):
+    data = comparison_payload()
+    data["grading_guidance"] = guidance
+    body, comparison = issue_request(monkeypatch, data=data, selections=["full", "some", "full", "some"])
     body["settings"] = {"provider": provider}
     before = deepcopy(comparison)
     seen, _ = server(monkeypatch, content={"best_fit_level_id": "some", "explanation": "The excerpt supports partial credit.", "evidence": ["A flood disrupts availability."]})
@@ -186,17 +202,134 @@ def test_explanation_uses_fm_and_keeps_every_original_score(local_cli, monkeypat
     assert result["best_fit_level"]["level_id"] == "some" and result["advisory_only"] is True
     assert comparison == before
     assert seen[-1][1]["model"] == "system"
-    context = json.loads(seen[-1][1]["messages"][1]["content"])
+    messages = seen[-1][1]["messages"]
+    assert messages[0]["content"] == explanations.ASSESSMENT_SYSTEM
+    context = json.loads(messages[1]["content"])
     assert "original_model_decisions" not in context and "agreed_decision" not in context
     assert context["submission_text"] == body["text"]
+    assert context["instructor_context"]["grading_guidance"] == body["grading_guidance"]
+    assert context["instructor_context"]["assignment_details"] == body["assignment_details"]
+    assert context["instructor_context"]["criterion"] == body["rubric"]["criteria"][0]
+    schema = seen[-1][1]["response_format"]["json_schema"]["schema"]
+    assert set(schema["required"]) == {"best_fit_level_id", "explanation", "evidence"}
+    assert schema["properties"]["best_fit_level_id"]["anyOf"] == [
+        {"type": "string", "enum": ["full", "some", "none"]}, {"type": "null"},
+    ]
 
 
 def test_auto_uses_ollama_before_inference_if_fm_unavailable(monkeypatch):
     body, _ = issue_request(monkeypatch)
     monkeypatch.setattr(apple_fm, "status", lambda *a: {"ready": False})
     monkeypatch.setattr(apple_fm, "generate", lambda *a, **k: pytest.fail("No Apple generation without readiness"))
-    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: ("local:tag", json.dumps({"verdict": "uncertain", "explanation": "Needs review.", "evidence": []})))
+    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: ("local:tag", json.dumps({"best_fit_level_id": None, "explanation": "Needs review.", "evidence": []})))
     assert explanations.explain(ExplanationRequest.model_validate(body))["provider"] == "ollama"
+
+
+@pytest.mark.parametrize("disagreement", [False, True])
+def test_auto_overflow_preserves_full_input_and_original_scores(local_cli, monkeypatch, disagreement):
+    data = comparison_payload()
+    data["assignment_details"] = "REFERENCE_START\n" + "Synthetic reference sentence. " * 1600 + "\nREFERENCE_END"
+    selections = ["full", "some", "full", "some"] if disagreement else None
+    body, comparison = issue_request(monkeypatch, data=data, selections=selections)
+    body["settings"] = {"provider": "auto", "model": "synthetic-local:tag"}
+    before, comparison_before = deepcopy(body), deepcopy(comparison)
+    seen, _ = server(monkeypatch)
+    original_cli = apple_fm._cli
+    counted, calls = [], []
+
+    def cli(args, *, text=""):
+        if args[0] == "count-tokens":
+            counted.append(text)
+            return 0, str(apple_fm.MAX_INPUT_TOKENS + 1)
+        return original_cli(args, text=text)
+
+    def guard():
+        assert explanations._LOCK.locked()
+        calls.append("guard")
+
+    def ollama(request, messages, schema):
+        assert explanations._LOCK.locked()
+        calls.append("ollama")
+        assert request.model_dump() == ExplanationRequest.model_validate(before).model_dump()
+        context = json.loads(messages[1]["content"])
+        assert context["instructor_context"]["assignment_details"] == data["assignment_details"]
+        assert context["instructor_context"]["grading_guidance"] == data["grading_guidance"]
+        assert context["instructor_context"]["criterion"] == data["rubric"]["criteria"][0]
+        assert context["submission_text"] == data["text"]
+        assert "original_model_decisions" not in context and "agreed_decision" not in context
+        assert messages[0]["content"] == explanations.ASSESSMENT_SYSTEM
+        assert set(schema["required"]) == {"best_fit_level_id", "explanation", "evidence"}
+        content = {"best_fit_level_id": "some", "explanation": "Review the complete source evidence.",
+                   "evidence": ["A flood disrupts availability."]}
+        return request.settings.model, json.dumps(content)
+
+    monkeypatch.setattr(apple_fm, "_cli", cli)
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = explanations.explain(ExplanationRequest.model_validate(body), runtime_guard=guard)
+    assert result["status"] == "ok" and result["provider"] == "ollama"
+    assert result["model"] == "synthetic-local:tag" and result["advisory_only"] is True
+    assert result["mode"] == ("disagreement" if disagreement else "agreement")
+    assert calls == ["guard", "ollama"]
+    assert len(counted) == 1
+    apple_context, _ = json.JSONDecoder().raw_decode(counted[0])
+    assert apple_context["instructor_context"]["assignment_details"] == data["assignment_details"]
+    assert all(path != "/v1/chat/completions" for path, _ in seen)
+    assert body == before and comparison == comparison_before
+    assert not explanations._LOCK.locked()
+
+
+def test_explicit_apple_overflow_does_not_switch_provider(local_cli, monkeypatch):
+    body, comparison = issue_request(monkeypatch)
+    body["settings"] = {"provider": "apple_fm"}
+    before = deepcopy(comparison)
+    original = apple_fm._cli
+    monkeypatch.setattr(apple_fm, "_cli", lambda args, **kw:
+        (0, str(apple_fm.MAX_INPUT_TOKENS + 1)) if args[0] == "count-tokens" else original(args, **kw))
+    monkeypatch.setattr(apple_fm, "_client", lambda: pytest.fail("No Apple inference after overflow"))
+    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: pytest.fail("Respect explicit Apple selection"))
+    result = explanations.explain(ExplanationRequest.model_validate(body))
+    assert result["status"] == "unavailable" and "input budget" in result["message"]
+    assert comparison == before and not explanations._LOCK.locked()
+
+
+@pytest.mark.parametrize("code,count", [(0, ""), (0, "invalid"), (0, "0"), (1, "7000")])
+def test_auto_unknown_token_budget_does_not_switch_provider(local_cli, monkeypatch, code, count):
+    body, _ = issue_request(monkeypatch)
+    monkeypatch.setattr(apple_fm, "status", lambda *a: {"ready": True})
+    original = apple_fm._cli
+    monkeypatch.setattr(apple_fm, "_cli", lambda args, **kw:
+        (code, count) if args[0] == "count-tokens" else original(args, **kw))
+    monkeypatch.setattr(apple_fm, "_client", lambda: pytest.fail("No inference with unknown token count"))
+    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: pytest.fail("Unknown budget must not trigger fallback"))
+    result = explanations.explain(ExplanationRequest.model_validate(body))
+    assert result["status"] == "unavailable" and "verify" in result["message"]
+    assert not explanations._LOCK.locked()
+
+
+def test_auto_budget_fallback_honors_runtime_guard_and_releases_lock(monkeypatch):
+    body, _ = issue_request(monkeypatch)
+    monkeypatch.setattr(apple_fm, "status", lambda *a: {"ready": True})
+    def oversized(*args, **kwargs):
+        raise apple_fm.InputBudgetExceeded("Verified local input overflow.")
+    def guard():
+        assert explanations._LOCK.locked()
+        raise explanations.Unavailable("Local Ollama is starting or stopping.")
+    monkeypatch.setattr(apple_fm, "generate", oversized)
+    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: pytest.fail("Runtime guard must block inference"))
+    result = explanations.explain(ExplanationRequest.model_validate(body), runtime_guard=guard)
+    assert result["status"] == "unavailable" and "starting or stopping" in result["message"]
+    assert not explanations._LOCK.locked()
+
+
+def test_auto_does_not_infer_budget_failure_from_error_text(monkeypatch):
+    body, _ = issue_request(monkeypatch)
+    monkeypatch.setattr(apple_fm, "status", lambda *a: {"ready": True})
+    def failure(*args, **kwargs):
+        raise apple_fm.Unavailable("This explanation exceeds Apple's local input budget.")
+    monkeypatch.setattr(apple_fm, "generate", failure)
+    monkeypatch.setattr(explanations, "_ollama_content", lambda *a: pytest.fail("Only verified budget overflow may fall back"))
+    result = explanations.explain(ExplanationRequest.model_validate(body))
+    assert result["status"] == "unavailable" and not explanations._LOCK.locked()
 
 
 def test_generation_failure_does_not_switch_to_ollama(local_cli, monkeypatch):
@@ -207,9 +340,10 @@ def test_generation_failure_does_not_switch_to_ollama(local_cli, monkeypatch):
     assert result["status"] == "unavailable" and not explanations._LOCK.locked()
 
 
-def test_fm_explanation_quotes_still_require_exact_evidence(local_cli, monkeypatch):
+@pytest.mark.parametrize("quote", ["Fabricated evidence", "flood", " A flood disrupts availability."])
+def test_fm_explanation_quotes_still_require_exact_evidence(local_cli, monkeypatch, quote):
     body, _ = issue_request(monkeypatch)
-    server(monkeypatch, content={"best_fit_level_id": "some", "explanation": "A generated claim.", "evidence": ["Fabricated evidence"]})
+    server(monkeypatch, content={"best_fit_level_id": "some", "explanation": "A generated claim.", "evidence": [quote]})
     result = client.post("/api/explain", json=body).json()
     assert result["status"] == "unavailable" and "quote" in result["message"]
 
