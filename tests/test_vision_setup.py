@@ -33,6 +33,7 @@ def client_for(handler):
 @pytest.mark.parametrize("version,cloud,valid", [
     ("0.40.3", {"disabled": True, "source": "env"}, True),
     ("0.40.5", {"disabled": True, "source": "env"}, True),
+    ("0.40.22", {"disabled": True, "source": "env"}, True),
     ("0.40.4", {"disabled": True, "source": "env"}, False),
     ("0.40.3", {"disabled": True, "source": "both"}, True),
     ("0.40.2", {"disabled": True, "source": "env"}, False),

@@ -69,7 +69,7 @@
           <button id="check-apple-fm" class="small-button" type="button">Check Apple fm</button>
           <p id="apple-fm-status" class="inline-status" role="status" aria-live="polite"></p>
         </div>
-        <div id="ollama-explanation-field" class="field"><label for="explanation-model">Installed Ollama model</label><input id="explanation-model" type="text" value="qwen38-27b:q4_k_m" placeholder="qwen38-27b:q4_k_m" spellcheck="false"><p class="field-help">Uses the dedicated local Ollama service at http://127.0.0.1:11435. No downloads or remote fallback. Explanations can take longer than grading and appear as they finish. <a href="/setup#ollama" target="_blank" rel="noopener">Local explanation setup</a>.</p></div>
+        <div id="ollama-explanation-field" class="field"><label for="explanation-model">Installed Ollama model</label><datalist id="explanation-examples"><option value="qwen38-27b:q4_k_m"></option><option value="qwen4:35b-a3b-q4_K_M"></option></datalist><input id="explanation-model" list="explanation-examples" type="text" value="qwen38-27b:q4_k_m" placeholder="qwen38-27b:q4_k_m" spellcheck="false"><p class="field-help">Enter the exact tag installed on the local Ollama service at http://127.0.0.1:11435. Suggestions are examples. No downloads or remote fallback. Explanations can take longer than grading and appear as they finish. <a href="/setup#ollama" target="_blank" rel="noopener">Local explanation setup</a>.</p></div>
       </div>
     </details>
 
