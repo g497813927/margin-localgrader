@@ -380,6 +380,12 @@ def serve_wrapper(directory, port, backend_port, context_size, native_library=No
             self.send_json(status, payload)
 
     class QuietServer(HTTPServer):
+        allow_reuse_address = False
+
+        def server_bind(self):
+            configure_listener(self.socket)
+            super().server_bind()
+
         def handle_error(self, request, client_address):
             pass
 
@@ -431,12 +437,16 @@ def stop_process(process):
             process.wait(timeout=10)
 
 
+def configure_listener(listener):
+    # Winsock permits concurrent listeners with SO_REUSEADDR. Check and
+    # acquire the wrapper port using the same policy on each platform.
+    option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+    listener.setsockopt(socket.SOL_SOCKET, option, 1)
+
+
 def check_port(port):
-    # Match HTTPServer/llama.cpp restart behavior: old TIME_WAIT connections
-    # must not block preflight, while an active listener must still fail bind.
-    # SO_REUSEPORT is deliberately not enabled.
     with socket.socket() as check:
-        check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        configure_listener(check)
         check.bind(("127.0.0.1", port))
 
 

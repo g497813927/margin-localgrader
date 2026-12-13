@@ -198,6 +198,22 @@ def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_t
     assert response.headers["cache-control"] == "no-store"
 
 
+@pytest.mark.parametrize("text,quote", [
+    ("A flood disrupts availability.", "flood"),
+    ("A flood disrupts availability.", " A flood disrupts availability."),
+    ("x" * 801, "xx"),
+])
+def test_ollama_rejects_evidence_outside_the_offered_choices(monkeypatch, text, quote):
+    data = comparison_payload()
+    data["text"] = text
+    body, comparison = issue_request(monkeypatch, data=data)
+    original = deepcopy(comparison)
+    mock_ollama(monkeypatch, content={"best_fit_level_id": "some", "explanation": "Reason", "evidence": [quote]})
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "unavailable" and "quote" in result["message"]
+    assert comparison == original
+
+
 def test_ollama_evidence_choices_preserve_source_and_full_submission(monkeypatch):
     data = comparison_payload()
     first = 'Workers’ “choice”\twas limited.'
