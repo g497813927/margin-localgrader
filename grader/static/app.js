@@ -957,6 +957,7 @@
 
   function renderExplanationSettings() {
     const supported = state.appleFmSupported === true;
+    $("explanation-timing").disabled = !state.explanationSettings?.enabled;
     if (!supported && state.explanationSettings?.provider === "apple_fm") {
       state.explanationSettings.provider = "auto";
     }
@@ -1395,7 +1396,7 @@
     return block;
   }
 
-  function prepareExplanations(comparison) {
+  function prepareExplanations(comparison, onRequest) {
     state.explanations = []; state.explanationContext = null; state.explanationElements.clear();
     if (!state.explanationSettings?.enabled || (comparison.results.length < 2 || comparison.results.length > 8) || !comparison.results.every((entry) => entry.ok)) return;
     for (const criterion of state.result.rubric.criteria) {
@@ -1408,6 +1409,17 @@
       const unanimous = rows.every((row) => row.level_id === rows[0].level_id);
       if (unanimous && rows[0].points >= maxFor(criterion)) continue;
       state.explanations.push({ criterion_id: criterion.id, mode: unanimous ? "agreement" : "disagreement", status: "pending", model: explanationModelLabel(), message: "Waiting for the local explanation model. Scores stay unchanged." });
+    }
+    if (onRequest) {
+      for (const record of state.explanations) {
+        if (comparison.comparison?.some((row) => row.id === record.criterion_id && row.comparison_receipt)) {
+          record.status = "ready";
+          delete record.message;
+        } else {
+          record.status = "ineligible";
+          record.message = "A current comparison is required to request an explanation.";
+        }
+      }
     }
   }
 
@@ -1430,13 +1442,26 @@
         container.append(evidence);
       }
     } else {
-      container.append(node("p", "explanation-text", record.message || "The local explanation is unavailable."));
+      if (record.status !== "ready") container.append(node("p", "explanation-text", record.message || "The local explanation is unavailable."));
       if (record.status === "ineligible") container.append(node("p", "field-help", "Grade again to create a current comparison before requesting an explanation."));
       const context = state.explanationContext;
-      if (record.status === "unavailable" && currentExplanation(context)) {
-        const retry = node("button", "small-button retry-explanation", "Retry explanation"); retry.type = "button";
-        retry.addEventListener("click", () => { if (record.status === "unavailable") void requestExplanation(record, context); });
-        container.append(retry);
+      if ((record.status === "ready" || record.status === "unavailable") && currentExplanation(context)) {
+        const ready = record.status === "ready";
+        const action = node("button", ready ? "small-button request-explanation" : "small-button retry-explanation",
+          ready ? "Request local explanation" : "Retry explanation");
+        action.type = "button";
+        action.addEventListener("click", () => {
+          if (!currentExplanation(context) || (record.status !== "ready" && record.status !== "unavailable")) return;
+          if (!context.onRequest) { void requestExplanation(record, context); return; }
+          if (state.assignmentReference.busy) {
+            status("assignment-reference-status", "Finish or cancel reference preparation before requesting an explanation.", true);
+            return;
+          }
+          record.status = "queued"; record.message = "Queued for local explanation.";
+          renderExplanation(record, container);
+          context.queue = context.queue.then(() => requestExplanation(record, context));
+        });
+        container.append(action);
       }
     }
     container.append(node("p", "field-help", `${record.model || "Local explanation model"} · Explanation only. Model and instructor scores are unchanged.`));
@@ -1474,9 +1499,7 @@
     if (container) renderExplanation(record, container);
   }
 
-  async function explainComparison(payload, comparison, revision, pageEpoch) {
-    const context = { payload, comparison, revision, pageEpoch, settings: clone(state.explanationSettings), inFlight: new Set() };
-    state.explanationContext = context;
+  async function explainComparison(context) {
     for (const record of [...state.explanations]) {
       if (!currentExplanation(context)) return;
       await requestExplanation(record, context);
@@ -1621,6 +1644,7 @@
     try { validate(); } catch (error) { announce(error.message, true); return; }
     const revision = state.revision;
     const pageEpoch = state.pageEpoch;
+    const onRequest = $("explanation-timing").value === "on-request";
     const models = currentModels();
     const payload = { rubric: clone(state.rubric), assignment_details: effectiveAssignmentDetails(), grading_guidance: state.gradingGuidance, models: clone(models), text: $("submission-text").value, submission_type: $("submission-code").checked ? "code" : "text", submission_name: $("submission-name").value.trim() || "Untitled submission" };
     if (state.submissionMode === "project") { payload.project_files = clone(state.project.files); payload.text = renderProjectSource(state.project.files); }
@@ -1640,9 +1664,13 @@
       const firstSuccessful = result.results.find((entry) => entry.ok);
       state.result = firstSuccessful?.result || null;
       state.overrides = {};
-      prepareExplanations(result);
+      prepareExplanations(result, onRequest);
+      if (state.explanations.length) {
+        state.explanationContext = { payload, comparison: result, revision, pageEpoch, onRequest,
+          settings: clone(state.explanationSettings), inFlight: new Set(), queue: Promise.resolve() };
+      }
       renderResults();
-      if (state.explanations.length) void explainComparison(payload, result, revision, pageEpoch);
+      if (state.explanationContext && !onRequest) void explainComparison(state.explanationContext);
       const completed = result.results.filter((entry) => entry.ok).length;
       status("grading-status", `${completed} / ${models.length} models returned predictions in ${Math.max(1, Math.round((Date.now() - start) / 1000))}s. ${completed === models.length ? "Compare the results below; uncertain scores require review." : "Review the predictions and local model errors below."}`, completed === 0);
       $("results-section").scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
@@ -1835,6 +1863,7 @@
     $("forget-workspace").addEventListener("click", () => {
       state.rubric = clone(state.defaults.rubric); state.expandedCriteria.clear(); state.models = clone(state.defaults.models);
       state.explanationSettings = clone(state.defaults.explanationSettings);
+      $("explanation-timing").value = "automatic";
       state.visionSettings = clone(state.defaults.visionSettings);
       state.assignmentDetails = ""; $("assignment-details").value = "";
       clearAssignmentReference();
@@ -1875,6 +1904,7 @@
 
   async function init() {
     setBusy(true);
+    $("explanation-timing").value = "automatic";
     // Disable browser autofill for text that can contain student data.
     for (const input of document.querySelectorAll("input,textarea")) input.setAttribute("autocomplete", "off");
     $("submission-text").value = ""; $("submission-name").value = ""; $("assignment-details").value = ""; $("grading-guidance").value = "";

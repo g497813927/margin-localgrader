@@ -69,7 +69,7 @@ def issue_request(monkeypatch, *, data=None, selections=None):
 
 def mock_ollama(monkeypatch, *, content=None, overrides=None, version="0.40.3", tags=None, metadata=None, error=None, model=DEFAULT_EXPLANATION_MODEL):
     seen, options = [], []
-    content = content or {"verdict": "agree", "explanation": "The mechanism is missing from the excerpt.",
+    content = content or {"best_fit_level_id": "some", "explanation": "The mechanism is missing from the excerpt.",
                           "evidence": ["A flood disrupts availability."]}
     tags = tags if tags is not None else [{"name": model, "digest": "local-checkpoint"}]
     metadata = metadata if metadata is not None else {
@@ -154,11 +154,11 @@ def test_explicit_installed_model_selection_is_not_replaced_by_new_default(monke
     assert comparison == before
 
 
-@pytest.mark.parametrize("verdict", ["agree", "disagree", "uncertain"])
-def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_text(monkeypatch, verdict):
+@pytest.mark.parametrize("best_fit_id,verdict", [("some", "agree"), ("full", "disagree"), ("none", "disagree"), (None, "uncertain")])
+def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_text(monkeypatch, best_fit_id, verdict):
     body, original = issue_request(monkeypatch)
     before = deepcopy(body)
-    seen, options = mock_ollama(monkeypatch, content={"verdict": verdict, "explanation": "Review this criterion's evidence.",
+    seen, options = mock_ollama(monkeypatch, content={"best_fit_level_id": best_fit_id, "explanation": "Review this criterion's evidence.",
                                                     "evidence": ["A flood disrupts availability."]})
     response = client.post("/api/explain", json=body)
     assert response.status_code == 200
@@ -172,23 +172,52 @@ def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_t
     assert all(body["text"] not in json.dumps(payload) for _, payload in seen[:-1])
     chat = seen[-1][1]
     assert chat["model"] == "qwen38-27b:q4_k_m"
-    assert chat["think"] is chat["stream"] is chat["truncate"] is chat["shift"] is False
+    assert chat["think"] is True
+    assert chat["stream"] is chat["truncate"] is chat["shift"] is False
     assert chat["keep_alive"] == 0
-    assert chat["options"] == {"num_ctx": 32768, "num_predict": 768, "temperature": 0}
+    assert chat["options"] == {"num_ctx": 32768, "num_predict": 4096, "temperature": 0}
     assert chat["format"]["additionalProperties"] is False
     assert [message["role"] for message in chat["messages"]] == ["system", "user"]
     context = json.loads(chat["messages"][1]["content"])
     assert context["submission_text"] == body["text"]
-    assert context["original_model_decisions"] == body["decisions"]
+    assert set(context) == {"instructor_context", "submission_text"}
+    assert set(context["instructor_context"]) == {
+        "rubric_title", "rubric_instructions", "assignment_details", "grading_guidance", "criterion"}
     assert context["instructor_context"]["criterion"] == body["rubric"]["criteria"][0]
     assert context["instructor_context"]["grading_guidance"] == body["grading_guidance"]
     assert context["instructor_context"]["assignment_details"] == body["assignment_details"]
     assert "UNRELATED_CRITERION_SENTINEL" not in json.dumps(chat)
-    assert "Agreement is not proof" in chat["messages"][0]["content"]
-    assert "more credit than the rubric supports" in chat["messages"][0]["content"]
+    assert chat["messages"][0]["content"] == explanations.ASSESSMENT_SYSTEM
+    assert set(chat["format"]["properties"]) == {"best_fit_level_id", "explanation", "evidence"}
+    assert list(chat["format"]["properties"]) == ["evidence", "explanation", "best_fit_level_id"]
+    assert set(chat["format"]["required"]) == {"best_fit_level_id", "explanation", "evidence"}
+    assert chat["format"]["properties"]["best_fit_level_id"]["anyOf"] == [
+        {"type": "string", "enum": ["full", "some", "none"]}, {"type": "null"}]
     assert options[0]["trust_env"] is options[0]["follow_redirects"] is False
     assert options[0]["timeout"].read == 300 and options[0]["timeout"].connect == 5
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_ollama_evidence_choices_preserve_source_and_full_submission(monkeypatch):
+    data = comparison_payload()
+    first = 'Workers’ “choice”\twas limited.'
+    second = 'Cafe\u0301 is distinct from Café.'
+    long_sentence = 'x' * 801 + '.'
+    data["text"] = f'{first}\r\n{second}\r\n{long_sentence}\r\nFINAL EVIDENCE.'
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, content={
+        "best_fit_level_id": "some", "explanation": "The submitted excerpt states the concern.", "evidence": [first],
+    })
+    response = client.post("/api/explain", json=body)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    assert response.json()["evidence"] == [first]
+    chat = seen[-1][1]
+    assert chat["format"]["properties"]["evidence"]["items"]["enum"] == [first, second, 'FINAL EVIDENCE.']
+    context = json.loads(chat["messages"][1]["content"])
+    assert context["submission_text"] == data["text"]
+    assert long_sentence in context["submission_text"]
+    assert comparison == before
 
 
 @pytest.mark.parametrize("change", ["text", "instructions", "rubric_points", "guidance", "assignment", "model", "provider", "endpoint", "order", "criterion", "points", "different_level"])
@@ -245,11 +274,9 @@ def test_disagreement_returns_only_existing_best_fit_without_changing_four_score
     assert "PRIVATE_THINKING_SENTINEL" not in response.text
     chat = seen[-1][1]
     prompt = chat["messages"][0]["content"]
-    assert "majority voting" in prompt and "probabilities as confidence" in prompt
-    assert "scores remain unchanged" in prompt and "supportive grading_guidance" in prompt
-    assert "even if none of the four models selected it" in prompt
+    assert prompt == explanations.ASSESSMENT_SYSTEM
     context = json.loads(chat["messages"][1]["content"])
-    assert context["original_model_decisions"] == body["decisions"]
+    assert set(context) == {"instructor_context", "submission_text"}
     assert context["submission_text"] == body["text"]
     assert context["instructor_context"]["grading_guidance"] == body["grading_guidance"]
     assert context["instructor_context"]["criterion"] == body["rubric"]["criteria"][0]
@@ -257,7 +284,8 @@ def test_disagreement_returns_only_existing_best_fit_without_changing_four_score
     assert set(chat["format"]["required"]) == {"best_fit_level_id", "explanation", "evidence"}
     assert chat["format"]["properties"]["best_fit_level_id"]["anyOf"] == [
         {"type": "string", "enum": ["full", "some", "none"]}, {"type": "null"}]
-    assert chat["think"] is chat["truncate"] is chat["shift"] is False
+    assert chat["think"] is True
+    assert chat["truncate"] is chat["shift"] is False
     assert chat["keep_alive"] == 0
 
 
@@ -273,6 +301,52 @@ def test_equal_points_with_distinct_rubric_ids_are_explainable_disagreement(monk
     result = client.post("/api/explain", json=body).json()
     assert result["mode"] == "disagreement"
     assert result["best_fit_level"] == {"level_id": "none", "label": "Missing", "points": points}
+
+
+def test_agreement_verdict_compares_level_identity_even_when_points_are_equal(monkeypatch):
+    data = comparison_payload()
+    data["rubric"]["criteria"][0]["levels"][2]["points"] = 3
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    mock_ollama(monkeypatch, content={"best_fit_level_id": "none",
+        "explanation": "Equal point values do not make the level definitions interchangeable.", "evidence": []})
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and result["mode"] == "agreement"
+    assert result["verdict"] == "disagree" and "best_fit_level" not in result
+    assert comparison == before
+
+
+@pytest.mark.parametrize("selections", [
+    ["some"] * 4, ["full", "some", "full", "some"], ["abstained", "some", "some", "some"],
+])
+def test_local_providers_receive_identical_independent_assessment_input(monkeypatch, selections):
+    body, comparison = issue_request(monkeypatch, selections=selections)
+    before = deepcopy(comparison)
+    request = ExplanationRequest.model_validate(body)
+    criterion, selected = explanations.eligible_criterion(request.rubric, request.criterion_id, request.decisions)
+    raw = json.dumps({"best_fit_level_id": "some", "explanation": "The excerpt provides partial evidence.",
+                      "evidence": ["A flood disrupts availability."]})
+    calls = []
+
+    def ollama(_request, messages, schema):
+        calls.append(("ollama", deepcopy(messages), deepcopy(schema)))
+        return "test-ollama", raw
+
+    def apple(messages, schema, *, endpoint, submission_text):
+        assert endpoint == request.settings.apple_fm_endpoint and submission_text == request.text
+        calls.append(("apple_fm", deepcopy(messages), deepcopy(schema)))
+        return "test-apple", raw
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    monkeypatch.setattr(explanations.apple_fm, "generate", apple)
+    ollama_result = explanations._generate(request, criterion, selected, provider="ollama")
+    apple_result = explanations._generate(request, criterion, selected, provider="apple_fm")
+    assert calls[0][0] == "ollama" and calls[1][0] == "apple_fm"
+    assert calls[0][1:] == calls[1][1:]
+    assert {k: v for k, v in ollama_result.items() if k not in {"provider", "model"}} == {
+        k: v for k, v in apple_result.items() if k not in {"provider", "model"}}
+    assert request.model_dump() == ExplanationRequest.model_validate(body).model_dump()
+    assert comparison == before
 
 
 @pytest.mark.parametrize("content", [
@@ -319,34 +393,46 @@ def dynamic_comparison_payload(count):
     return data
 
 
-@pytest.mark.parametrize("count,count_word", [(2, "two"), (5, "five"), (8, "eight")])
-@pytest.mark.parametrize("disagreement", [False, True])
-def test_dynamic_explanations_bind_all_models_and_use_correct_count_without_score_changes(monkeypatch, count, count_word, disagreement):
+@pytest.mark.parametrize("count", range(2, 9))
+def test_model_count_and_review_mode_do_not_change_blind_prompt_or_schema(monkeypatch, count):
     data = dynamic_comparison_payload(count)
-    choices = ["none"] + ["some"] * (count-1) if disagreement else ["some"] * count
-    body, comparison = issue_request(monkeypatch, data=data, selections=choices)
-    assert body["comparison_receipt"]
-    before_body, before_comparison = deepcopy(body), deepcopy(comparison)
-    content = {"explanation": "Review the stated criterion against the evidence.",
-               "evidence": ["A flood disrupts availability."]}
-    content.update({"best_fit_level_id": "some"} if disagreement else {"verdict": "agree"})
-    seen, _ = mock_ollama(monkeypatch, content=content)
-    response = client.post("/api/explain", json=body)
-    assert response.status_code == 200 and response.json()["status"] == "ok"
-    assert response.json()["mode"] == ("disagreement" if disagreement else "agreement")
-    assert response.json()["advisory_only"] is True
-    messages = seen[-1][1]["messages"]
-    assert f"The {count_word} original scores remain unchanged" in messages[0]["content"]
-    if disagreement:
-        assert f"reviewing {count_word} conflicting rubric ratings" in messages[0]["content"]
-        assert response.json()["best_fit_level"] == {"level_id": "some", "label": "Partial", "points": 3.0}
-    else:
-        assert f"{count_word.capitalize()} local decision models" in messages[0]["content"]
-        assert "best_fit_level" not in response.json()
-    assert json.loads(messages[1]["content"])["original_model_decisions"] == body["decisions"]
-    assert "DISPLAY_ONLY_SENTINEL" not in json.dumps(messages)
-    assert body == before_body and comparison == before_comparison
-    assert "majority voting" in messages[0]["content"]
+    baseline = None
+    for mode, first_choice in [("agreement", "some"), ("disagreement", "none"), ("abstention", "abstained")]:
+        body, comparison = issue_request(monkeypatch, data=data, selections=[first_choice] + ["some"] * (count-1))
+        assert body["comparison_receipt"]
+        before_body, before_comparison = deepcopy(body), deepcopy(comparison)
+        seen, _ = mock_ollama(monkeypatch, content={
+            "best_fit_level_id": "some", "explanation": "Review the stated criterion against the evidence.",
+            "evidence": ["A flood disrupts availability."]})
+        response = client.post("/api/explain", json=body)
+        result = response.json()
+        assert response.status_code == 200 and result["status"] == "ok"
+        assert result["mode"] == mode and result["advisory_only"] is True
+        if mode == "agreement":
+            assert result["verdict"] == "agree" and "best_fit_level" not in result
+        else:
+            assert result["verdict"] == "best_fit"
+            assert result["best_fit_level"] == {"level_id": "some", "label": "Partial", "points": 3.0}
+        chat = seen[-1][1]
+        context = json.loads(chat["messages"][1]["content"])
+        assert context == {"instructor_context": {
+            "rubric_title": data["rubric"]["title"], "rubric_instructions": data["rubric"]["instructions"],
+            "assignment_details": data["assignment_details"], "grading_guidance": data["grading_guidance"],
+            "criterion": data["rubric"]["criteria"][0],
+        }, "submission_text": data["text"]}
+        assert chat["messages"][0] == {"role": "system", "content": explanations.ASSESSMENT_SYSTEM}
+        assert set(chat["format"]["properties"]) == {"best_fit_level_id", "explanation", "evidence"}
+        assert set(chat["format"]["required"]) == {"best_fit_level_id", "explanation", "evidence"}
+        assert chat["format"]["properties"]["best_fit_level_id"]["anyOf"] == [
+            {"type": "string", "enum": ["full", "some", "none"]}, {"type": "null"}]
+        model_input = (chat["messages"], chat["format"])
+        if baseline is None:
+            baseline = deepcopy(model_input)
+        assert model_input == baseline
+        serialized = json.dumps(model_input)
+        assert "DISPLAY_ONLY_SENTINEL" not in serialized
+        assert all(item["model"] not in serialized and item["endpoint"] not in serialized for item in body["decisions"])
+        assert body == before_body and comparison == before_comparison
 
 
 @pytest.mark.parametrize("change", ["two_model_subset", "five_model_subset", "reorder", "replace", "add"])
@@ -480,12 +566,14 @@ def test_incomplete_or_invalid_generation_never_fabricates_explanation(monkeypat
 
 
 @pytest.mark.parametrize("content", [
-    {"verdict": "agree", "explanation": "Reason", "evidence": ["Invented quotation."]},
-    {"verdict": "agree", "explanation": "Reason", "evidence": [""]},
-    {"verdict": "agree", "explanation": "Reason", "evidence": [], "points": 9},
-    {"verdict": "wrong", "explanation": "Reason", "evidence": []},
-    {"verdict": "agree", "explanation": "", "evidence": []},
-    {"verdict": "agree", "explanation": "control\x00character", "evidence": []},
+    {"best_fit_level_id": "some", "explanation": "Reason", "evidence": ["Invented quotation."]},
+    {"best_fit_level_id": "some", "explanation": "Reason", "evidence": [""]},
+    {"best_fit_level_id": "some", "explanation": "Reason", "evidence": [], "points": 9},
+    {"best_fit_level_id": "wrong", "explanation": "Reason", "evidence": []},
+    {"best_fit_level_id": "some", "explanation": "Reason", "evidence": [], "verdict": "agree"},
+    {"verdict": "agree", "explanation": "Reason", "evidence": []},
+    {"best_fit_level_id": "some", "explanation": "", "evidence": []},
+    {"best_fit_level_id": "some", "explanation": "control\x00character", "evidence": []},
 ])
 def test_generated_content_must_be_advisory_structured_and_quotes_verified(monkeypatch, content):
     body, _ = issue_request(monkeypatch)
@@ -497,7 +585,7 @@ def test_generated_content_must_be_advisory_structured_and_quotes_verified(monke
 
 def test_absent_evidence_can_be_explained_without_inventing_quotes(monkeypatch):
     body, _ = issue_request(monkeypatch)
-    mock_ollama(monkeypatch, content={"verdict": "uncertain", "explanation": "The excerpt may omit relevant material.", "evidence": []})
+    mock_ollama(monkeypatch, content={"best_fit_level_id": None, "explanation": "The excerpt may omit relevant material.", "evidence": []})
     assert client.post("/api/explain", json=body).json()["evidence"] == []
 
 
@@ -604,6 +692,210 @@ def test_large_complete_input_is_rejected_without_truncation_or_network(monkeypa
     assert result["status"] == "unavailable" and "No text was truncated" in result["message"]
 
 
+def test_source_choices_count_toward_complete_input_budget_before_any_http(monkeypatch):
+    data = comparison_payload()
+    sentences = [f'Source sentence {index}: ' + 'x' * 95 + '.' for index in range(650)]
+    data["text"] = '\n'.join(sentences)
+    for model in data["models"]:
+        model["max_input_chars"] = 200000
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    request = ExplanationRequest.model_validate(body)
+    criterion, selected = explanations.eligible_criterion(request.rubric, request.criterion_id, request.decisions)
+    messages = explanations.build_messages(request, criterion, selected)
+    assert sum(len(message["content"].encode()) for message in messages) < 128000
+    assert len(data["text"].encode()) + len(json.dumps(sentences).encode()) > 128000
+    no_ollama(monkeypatch)
+    response = client.post("/api/explain", json=body)
+    result = response.json()
+    assert response.status_code == 200 and result["status"] == "unavailable"
+    assert "128,000" in result["message"] and "No text was truncated" in result["message"]
+    assert "explanation" not in result and "evidence" not in result
+    assert body["text"] == data["text"] and comparison == before
+
+
+def reference_navigation_payload():
+    data = comparison_payload()
+    data["assignment_details"] = "SOURCE_START\r\n" + "".join(
+        f"Section {index}: A request flood can consume the service's finite capacity, delaying legitimate users.\r\n"
+        for index in range(100)
+    ) + "SOURCE_END: A flood disrupts availability."
+    assert len(data["assignment_details"]) >= 8192
+    return data
+
+
+def independent_navigation_assessment(request):
+    return request.settings.model, json.dumps({
+        "best_fit_level_id": "some", "explanation": "The excerpt identifies the availability impact.",
+        "evidence": ["A flood disrupts availability."],
+    })
+
+
+def test_local_reference_navigation_preserves_complete_inputs_and_original_scores(monkeypatch):
+    data = reference_navigation_payload()
+    body, comparison = issue_request(monkeypatch, data=data, selections=["full", "some", "full", "some"])
+    before_body, before_scores = deepcopy(body), deepcopy(comparison)
+    calls, chosen = [], []
+
+    def ollama(request, messages, schema, *, locating=False):
+        assert explanations._LOCK.locked()
+        context = json.loads(messages[1]["content"])
+        calls.append(locating)
+        if locating:
+            assert set(context) == {"writer", "criterion", "source_blocks"}
+            assert context["writer"] == data["text"]
+            assert data["rubric"]["criteria"][0]["name"] in context["criterion"]
+            assert data["rubric"]["criteria"][0]["description"] in context["criterion"]
+            blocks = context["source_blocks"]
+            source = []
+            for number, block in enumerate(blocks, 1):
+                prefix, exact_text = block.split(" ", 1)
+                assert prefix == str(number)
+                source.append(exact_text)
+            assert "".join(source) == data["assignment_details"]
+            assert set(schema["required"]) == {"passage_ids"}
+            chosen.extend([source[0], source[-1]])
+            return request.settings.model, json.dumps({"passage_ids": [1, len(blocks)]})
+        instructor = context["instructor_context"]
+        assert instructor["possible_source_passages"] == chosen
+        assert instructor["assignment_details"] == data["assignment_details"]
+        assert instructor["grading_guidance"] == data["grading_guidance"]
+        assert instructor["criterion"] == data["rubric"]["criteria"][0]
+        assert context["submission_text"] == data["text"]
+        assert "original_model_decisions" not in context and "agreed_decision" not in context
+        assert set(schema["required"]) == {"evidence", "explanation", "best_fit_level_id"}
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and result["mode"] == "disagreement"
+    assert result["best_fit_level"]["level_id"] == "some"
+    assert calls == [True, False]
+    assert body == before_body and comparison == before_scores
+
+
+@pytest.mark.parametrize("raw", [
+    '{"passage_ids":[0]}', '{"passage_ids":[999999]}', '{"passage_ids":[true]}',
+    '{"passage_ids":["1"]}', '{"passage_ids":[1,1]}', '{"passage_ids":[1],"override":"fabricated"}',
+    '{"passage_ids":[1,2,3,4]}', '[]', 'not JSON',
+])
+def test_invalid_reference_navigation_does_not_project_hints_or_change_assessment(monkeypatch, raw):
+    data = reference_navigation_payload()
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    calls = []
+
+    def ollama(request, messages, schema, *, locating=False):
+        calls.append(locating)
+        if locating:
+            return request.settings.model, raw
+        context = json.loads(messages[1]["content"])
+        assert "possible_source_passages" not in context["instructor_context"]
+        assert context["instructor_context"]["assignment_details"] == data["assignment_details"]
+        assert context["submission_text"] == data["text"]
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and result["verdict"] == "agree"
+    assert calls == [True, False] and comparison == before
+
+
+def test_unavailable_optional_reference_navigation_keeps_baseline_assessment(monkeypatch):
+    data = reference_navigation_payload()
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    calls = []
+
+    def ollama(request, messages, schema, *, locating=False):
+        calls.append(locating)
+        if locating:
+            raise explanations.Unavailable("Synthetic locator unavailable.")
+        context = json.loads(messages[1]["content"])
+        assert "possible_source_passages" not in context["instructor_context"]
+        assert context["instructor_context"]["assignment_details"] == data["assignment_details"]
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and calls == [True, False]
+    assert comparison == before
+
+
+@pytest.mark.parametrize("many_short_lines", [False, True])
+def test_optional_navigation_budget_falls_back_without_shortening_reference(monkeypatch, many_short_lines):
+    data = reference_navigation_payload()
+    if many_short_lines:
+        data["assignment_details"] = "x\n" * 4500
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    request = ExplanationRequest.model_validate(body)
+    criterion, selected = explanations.eligible_criterion(request.rubric, request.criterion_id, request.decisions)
+    base = explanations.build_messages(request, criterion, selected)
+    schema = explanations.DisagreementContent.model_json_schema()
+    schema["properties"]["best_fit_level_id"]["anyOf"] = [
+        {"type": "string", "enum": [level.id for level in criterion.levels]}, {"type": "null"},
+    ]
+    schema = explanations.constrain_evidence(schema, request.text)
+    monkeypatch.setattr(explanations, "MAX_PROMPT_BYTES", explanations._prompt_size(base, schema))
+    calls = []
+
+    def ollama(request, messages, schema, *, locating=False):
+        calls.append(locating)
+        if locating:
+            return request.settings.model, json.dumps({"passage_ids": [1]})
+        assert messages == base
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok"
+    assert calls == ([False] if many_short_lines else [True, False])
+    assert comparison == before
+
+
+@pytest.mark.parametrize("reference", ["", "x" * 8191])
+def test_short_reference_preserves_single_assessment_call(monkeypatch, reference):
+    data = comparison_payload()
+    data["assignment_details"] = reference
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    calls = []
+
+    def ollama(request, messages, schema, *, locating=False):
+        calls.append(locating)
+        context = json.loads(messages[1]["content"])
+        assert context["instructor_context"]["assignment_details"] == reference
+        assert "possible_source_passages" not in context["instructor_context"]
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and calls == [False]
+    assert comparison == before
+
+
+def test_checkpoint_rejection_retries_without_optional_passages(monkeypatch):
+    data = reference_navigation_payload()
+    body, _ = issue_request(monkeypatch, data=data)
+    attempts = []
+
+    def ollama(request, messages, schema, *, locating=False):
+        if locating:
+            return request.settings.model, '{"passage_ids":[1]}'
+        instructor = json.loads(messages[1]["content"])["instructor_context"]
+        assert instructor["assignment_details"] == data["assignment_details"]
+        enriched = "possible_source_passages" in instructor
+        attempts.append(enriched)
+        if enriched:
+            raise explanations._ChatInputRejected("Input too long.")
+        return independent_navigation_assessment(request)
+
+    monkeypatch.setattr(explanations, "_ollama_content", ollama)
+    assert client.post("/api/explain", json=body).json()["status"] == "ok"
+    assert attempts == [True, False]
+
+
 @pytest.mark.parametrize("response", [httpx.Response(302, headers={"location": "https://external.example"}),
                                       httpx.Response(500, text="PRIVATE_SERVER_ERROR"),
                                       httpx.Response(200, text="PRIVATE_INVALID_JSON"),
@@ -643,11 +935,9 @@ def test_native_abstention_gets_independent_explanation_without_assigning_scores
         assert row['status'] == 'abstained' and row['points'] is None and row['level_id'] is None
         assert comparison['results'][0]['result']['total'] is None
     messages = seen[-1][1]['messages']
-    assert 'not a zero' in messages[0]['content']
-    assert 'Never fill or overwrite a score' in messages[0]['content']
+    assert messages[0]['content'] == explanations.ASSESSMENT_SYSTEM
     context = json.loads(messages[1]['content'])
-    assert context['original_model_decisions'] == body['decisions']
-    assert 'agreed_decision' not in context
+    assert set(context) == {'instructor_context', 'submission_text'}
 
 
 @pytest.mark.parametrize('mutation', ['invent_rating', 'invent_abstention', 'omit_model', 'alter_source'])

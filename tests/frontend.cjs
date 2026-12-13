@@ -40,6 +40,31 @@ function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  // An instructor can request an individual advisory review after inspecting its scores.
+  {
+    const {test,get,result,pending,requests}=setup(); test.bindEvents(); test.state.explanationSettings.enabled=true;
+    get('submission-text').value='Synthetic student evidence.'; get('explanation-timing').value='on-request';
+    const entries=test.currentModels().map((settings,index)=>({ok:true,label:'Local '+index,result:{...result,...settings,
+      criteria:[{...result.criteria[0],level_id:index?'no':'yes',points:index?0:9}],total:index?0:9}}));
+    const comparison={results:entries,comparison:[{id:'c',disagrees:true,comparison_receipt:'signed-local-comparison'}],warnings:[]};
+    const grade=test.grade(); respond(pending(),comparison); await grade;
+    assert.deepEqual(requests.map(request=>request.url),['/api/compare']);
+    const content=get('results-content'), action=content.querySelector('.request-explanation');
+    assert.equal(action.textContent,'Request local explanation'); assert.equal(test.state.explanations[0].status,'ready');
+    const instructor=content.querySelector('input'); instructor.value='8'; instructor.listeners.get('input')();
+    get('explanation-timing').value='automatic';
+    action.click(); action.click(); await tick(); assert.equal(requests.length,2); assert.equal(pending().url,'/api/explain');
+    const body=JSON.parse(pending().options.body); assert.equal(body.comparison_receipt,'signed-local-comparison');
+    assert.equal(body.criterion_id,'c'); assert.equal(body.text,'Synthetic student evidence.');
+    assert.deepEqual(body.decisions.map(row=>row.points),[9,0]);
+    respond(pending(),{status:'ok',mode:'disagreement',verdict:'uncertain',explanation:'Synthetic advisory review.',evidence:[]}); await tick();
+    assert.equal(test.state.overrides.c.points,8); assert.deepEqual(entries.map(entry=>entry.result.criteria[0].points),[9,0]);
+    const automatic=test.grade(); respond(pending(),comparison); await automatic;
+    assert.equal(pending().url,'/api/explain'); respond(pending(),{status:'ok',explanation:'Automatic review.',evidence:[]}); await tick();
+    get('explanation-timing').value='on-request';
+    const withoutReceipt=test.grade(); respond(pending(),{...comparison,comparison:[{id:'c',disagrees:true}]}); await withoutReceipt;
+    assert.equal(test.state.explanations[0].status,'ineligible'); assert.equal(content.querySelector('.request-explanation'),null);
+  }
   {
     const {test,get,pending,requests,result}=setup(); test.selectSubmissionMode('project');
     test.state.project.files=[{path:'src/main.py',text:'def add(a,b): return a+b'},{path:'tests/test_main.py',text:'import unittest'}];
