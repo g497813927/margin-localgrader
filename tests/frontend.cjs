@@ -230,6 +230,29 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(test.state.gradingGuidance,'Shared guidance');
     assert.equal(test.state.rubric.title,'Synthetic rubric');
   }
+  // A subset may report the same caveat even when the other models do not.
+  {
+    const {test,get,result}=setup();
+    const entries=[
+      {label:'Model A',ok:true,result:{...result,warnings:['Subset warning','Subset warning','One-off','One-off']}},
+      {label:'Model B',ok:false,error:'Unavailable'},
+      {label:'Model C',ok:true,result:{...result,warnings:['Different warning']}},
+      {label:'Model D',ok:true,result:{...result,warnings:['Subset warning']}},
+    ];
+    const original=JSON.stringify(entries);
+    test.state.result=result;
+    test.state.comparison={results:entries,comparison:[{id:'c',disagrees:false}]};
+    test.renderResults();
+    const content=get('results-content'), cards=content.querySelectorAll('.comparison-total');
+    assert.equal(content.querySelectorAll('.shared-model-warning').length,1);
+    assert.equal(content.querySelector('.warning-sources').textContent,'Reported by Model A, Model D');
+    assert.equal(content.textContent.split('Subset warning').length,2);
+    assert.equal(cards[0].querySelectorAll('.model-warning').length,1);
+    assert.equal(cards[0].querySelector('.model-warning').textContent,'One-off');
+    assert.match(cards[1].textContent,/Unavailable/);
+    assert.equal(cards[2].querySelector('.model-warning').textContent,'Different warning');
+    assert.equal(JSON.stringify(entries),original);
+  }
   // Clearing the shared server cache is independent of form inputs and scores.
   {
     const {test,get,result,pending,requests}=setup(); test.bindEvents();

@@ -1642,10 +1642,13 @@
     content.replaceChildren();
     const entries = state.comparison.results;
     const successful = entries.filter(entry => entry.ok);
-    const sharedWarnings = new Set(successful.length > 1
-      ? (successful[0].result.warnings || []).filter(warning =>
-          successful.every(entry => entry.result.warnings?.includes(warning)))
-      : []);
+    const warningSources = new Map();
+    for (const entry of successful) {
+      for (const warning of new Set(entry.result.warnings || [])) {
+        if (!warningSources.has(warning)) warningSources.set(warning, []);
+        warningSources.get(warning).push(entry.label);
+      }
+    }
     const totals = node("div", "comparison-totals");
     for (const entry of entries) {
       const card = node("article", `comparison-total${entry.ok ? "" : " model-failed"}`);
@@ -1666,8 +1669,8 @@
         }
         const identifier = entry.result.model || entry.result.provider || "Local model";
         if (!entry.label.endsWith(" · " + identifier)) card.append(node("p", "model-identifier", identifier));
-        for (const warning of entry.result.warnings || []) {
-          if (!sharedWarnings.has(warning)) card.append(node("p", "model-warning", warning));
+        for (const warning of new Set(entry.result.warnings || [])) {
+          if (warningSources.get(warning).length === 1) card.append(node("p", "model-warning", warning));
         }
       } else {
         card.append(node("h3", "", "Model unavailable"));
@@ -1677,7 +1680,12 @@
     }
     const appendModelTotals = () => {
       content.append(totals);
-      for (const warning of sharedWarnings) content.append(node("p", "comparison-note", warning));
+      for (const [warning, sources] of warningSources) {
+        if (sources.length < 2) continue;
+        const note = node("p", "comparison-note shared-model-warning", warning);
+        note.append(node("span", "warning-sources", "Reported by " + sources.join(", ")));
+        content.append(note);
+      }
       for (const warning of state.comparison.warnings || []) content.append(node("p", "notice", warning));
     };
     setReviewVisible(true);

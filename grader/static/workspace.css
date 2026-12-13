@@ -337,6 +337,8 @@ h1 { font: 400 clamp(31px, 3.2vw, 42px)/1.12 var(--serif); letter-spacing: -1.35
 .results-title h2 { font-size: 30px; }
 .comparison-totals, .decision-pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 232px), 1fr)); gap: 12px; }
 .comparison-total { padding: 18px; }
+.shared-model-warning { overflow-wrap: anywhere; }
+.warning-sources { display: block; font-weight: 600; color: var(--body); margin-top: 3px; }
 .comparison-total .model-label, .model-decision-block .model-label { font-size: 13px; font-weight: 600; color: var(--green); letter-spacing: 0; }
 .comparison-total > p:not(.model-label), .model-decision-block .selected-description,
 .comparison-note, .model-footnote, .override-label, .review-badge, .agreement-badge,
