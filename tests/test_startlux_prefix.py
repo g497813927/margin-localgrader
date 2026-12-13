@@ -94,11 +94,15 @@ def test_required_prefix_cache_fails_without_build_dependencies(monkeypatch, tmp
     assert "internal build path" not in result.out + result.err
 
 
-def test_prefix_auto_mode_falls_back_to_legacy_before_serving(monkeypatch, tmp_path):
+@pytest.mark.parametrize("native_failure", ["build", "readiness", None])
+def test_prefix_auto_mode_verifies_native_before_serving_or_falling_back(monkeypatch, tmp_path, native_failure):
     monkeypatch.setattr(runtime.sys, "argv", ["run_startlux.py", "--auto-prefix-cache", "--model-dir", str(tmp_path)])
     monkeypatch.setattr(runtime, "check_port", lambda port: None)
     monkeypatch.setattr(runtime, "verify_assets", lambda root: None)
-    monkeypatch.setattr(native, "build_library", Mock(side_effect=RuntimeError("Missing development files")))
+    build = Mock(return_value=tmp_path / "lib")
+    if native_failure == "build":
+        build.side_effect = RuntimeError("Missing development files")
+    monkeypatch.setattr(native, "build_library", build)
     monkeypatch.setattr(runtime.subprocess, "run", Mock(return_value=SimpleNamespace(stdout="version: 1.1.0", stderr="")))
     children = []
 
@@ -108,12 +112,27 @@ def test_prefix_auto_mode_falls_back_to_legacy_before_serving(monkeypatch, tmp_p
         children.append(command)
         return child
 
+    checks = []
+
+    def ready(process, port, *, require_native=False):
+        checks.append((port, require_native))
+        if require_native and native_failure == "readiness":
+            raise runtime.SafeRuntimeError("Native initialization failed")
+
     monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    monkeypatch.setattr(runtime, "wait_ready", lambda process, port: None)
+    monkeypatch.setattr(runtime, "wait_ready", ready)
     with pytest.raises(SystemExit):
         runtime.main()
-    assert len(children) == 2 and "--no-cache-idle-slots" in children[0]
-    assert "--_serve-wrapper" in children[1] and "--_native-library" not in children[1]
+    expected = []
+    if native_failure != "build":
+        expected.append((1236, True))
+        assert "--_native-library" in children[0]
+    if native_failure is not None:
+        expected.extend([(1237, False), (1236, False)])
+        assert "--no-cache-idle-slots" in children[-2]
+        assert "--_serve-wrapper" in children[-1] and "--_native-library" not in children[-1]
+    assert checks == expected
+    assert len(children) == len(checks)
 
 
 def test_auto_fallback_checks_both_ports_before_starting_children(monkeypatch, tmp_path):
