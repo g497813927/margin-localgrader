@@ -12,7 +12,7 @@ HTTP_CLIENT = httpx.Client
 MODEL = "synthetic-local:latest"
 
 
-def mock_local(monkeypatch, *, chat=None, metadata=None, model=MODEL, version="0.40.19"):
+def mock_local(monkeypatch, *, chat=None, metadata=None, model=MODEL, version="0.40.19", status=None):
     seen, options = [], []
     def handle(request):
         body = json.loads(request.content) if request.content else None
@@ -20,6 +20,8 @@ def mock_local(monkeypatch, *, chat=None, metadata=None, model=MODEL, version="0
         assert str(request.url).startswith("http://127.0.0.1:11435/api/")
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": version})
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json=status if status is not None else {"cloud": {"disabled": True}})
         if request.url.path == "/api/tags":
             return httpx.Response(200, json={"models": [{"name": model}]})
         if request.url.path == "/api/show":
@@ -46,6 +48,15 @@ def test_unreviewed_ollama_never_receives_the_assignment(monkeypatch):
     with pytest.raises(explanations.Unavailable, match="reviewed local Ollama"):
         reference.prepare_reference("A synthetic assignment", MODEL)
     assert seen == [("/api/version", None)]
+
+
+@pytest.mark.parametrize("status", [{}, {"cloud": {"disabled": False}}])
+def test_reference_requires_explicit_cloud_off_before_content(monkeypatch, status):
+    seen, _ = mock_local(monkeypatch, status=status)
+    with pytest.raises(explanations.Unavailable, match="cloud access disabled"):
+        reference.prepare_reference("A synthetic assignment", MODEL)
+    assert seen == [("/api/version", None), ("/api/status", None)]
+    assert not explanations._LOCK.locked()
 
 
 def chats(seen):

@@ -181,7 +181,12 @@ def reviewed_runtime_version(client):
 
 
 def _installed_model_details(client, requested):
+    # The loopback service may have restarted since the launcher's check.
+    # Apply the same precondition to explanations, references and images.
     reviewed_runtime_version(client)
+    cloud = _json_request(client, "GET", "/api/status", limit=32000).get("cloud")
+    if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
+        raise Unavailable("The local Ollama service must report cloud access disabled before receiving content.")
     tags = _json_request(client, "GET", "/api/tags").get("models")
     if not isinstance(tags, list):
         raise Unavailable("Could not verify the installed local explanation model.")

@@ -90,7 +90,7 @@ def test_single_local_image_is_normalized_and_transferred_only_after_privacy_che
         "description": "A rectangular node points to a circular node.",
         "uncertainties": ["The arrow's label is illegible."],
     }
-    assert [path for path, _ in seen] == ["/api/status", "/api/version", "/api/tags", "/api/show", "/api/show", "/api/chat"]
+    assert [path for path, _ in seen] == ["/api/version", "/api/status", "/api/tags", "/api/show", "/api/show", "/api/chat"]
     assert all("images" not in json.dumps(body) and image not in json.dumps(body) for _, body in seen[:-1])
     chat = seen[-1][1]
     assert chat["messages"][1]["images"] == [normalized["image_data_url"].split(",", 1)[1]]
@@ -122,7 +122,7 @@ def test_cloud_status_must_be_explicit_before_image_or_model_calls(monkeypatch, 
     seen, _ = mock_ollama(monkeypatch, cloud=cloud)
     with pytest.raises(vision.VisionUnavailable, match="cloud access disabled"):
         vision.analyze_image(synthetic_image(), MODEL)
-    assert [path for path, _ in seen] == ["/api/status"]
+    assert seen == [("/api/version", None), ("/api/status", None)]
     assert not explanations._LOCK.locked()
 
 
@@ -169,7 +169,7 @@ def test_unreviewed_daemon_never_receives_an_image(monkeypatch, version):
     seen, _ = mock_ollama(monkeypatch, version=version)
     with pytest.raises(vision.VisionUnavailable, match="reviewed local Ollama"):
         vision.analyze_image(synthetic_image(), MODEL)
-    assert [path for path, _ in seen] == ["/api/status", "/api/version"]
+    assert seen == [("/api/version", None)]
 
 
 @pytest.mark.parametrize("required,version,permitted", [
