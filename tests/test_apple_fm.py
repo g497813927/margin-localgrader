@@ -340,9 +340,10 @@ def test_generation_failure_does_not_switch_to_ollama(local_cli, monkeypatch):
     assert result["status"] == "unavailable" and not explanations._LOCK.locked()
 
 
-def test_fm_explanation_quotes_still_require_exact_evidence(local_cli, monkeypatch):
+@pytest.mark.parametrize("quote", ["Fabricated evidence", "flood", " A flood disrupts availability."])
+def test_fm_explanation_quotes_still_require_exact_evidence(local_cli, monkeypatch, quote):
     body, _ = issue_request(monkeypatch)
-    server(monkeypatch, content={"best_fit_level_id": "some", "explanation": "A generated claim.", "evidence": ["Fabricated evidence"]})
+    server(monkeypatch, content={"best_fit_level_id": "some", "explanation": "A generated claim.", "evidence": [quote]})
     result = client.post("/api/explain", json=body).json()
     assert result["status"] == "unavailable" and "quote" in result["message"]
 

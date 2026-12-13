@@ -15,9 +15,10 @@ import re
 import secrets
 import threading
 import time
+from typing import Annotated
 
 import httpx
-from pydantic import Field, ValidationError
+from pydantic import Field, StringConstraints, ValidationError
 
 from . import apple_fm
 from .quote_evidence import constrain_evidence
@@ -48,7 +49,7 @@ class _ChatInputRejected(Unavailable):
 
 
 class DisagreementContent(StrictModel):
-    evidence: list[str] = Field(max_length=4)
+    evidence: list[Annotated[str, StringConstraints(strip_whitespace=False)]] = Field(max_length=4)
     explanation: str = Field(min_length=1, max_length=3000)
     best_fit_level_id: str | None = Field(max_length=64)
 
@@ -367,6 +368,7 @@ def _generate(request, criterion, selected, *, provider="ollama"):
     output_schema["properties"]["best_fit_level_id"]["anyOf"] = [
         {"type": "string", "enum": [level.id for level in criterion.levels]}, {"type": "null"}]
     output_schema = constrain_evidence(output_schema, request.text)
+    offered = frozenset(output_schema["properties"]["evidence"]["items"].get("enum", ()))
     # The source-quote vocabulary also consumes model context. Reject overflow
     # explicitly rather than removing excerpts or truncating the submission.
     messages = build_messages(request, criterion, selected)
@@ -387,7 +389,9 @@ def _generate(request, criterion, selected, *, provider="ollama"):
         content = DisagreementContent.model_validate_json(raw_content)
     except (ValidationError, ValueError, TypeError):
         raise Unavailable("The local model did not return the required structured explanation.") from None
-    if any(not quote or len(quote) > 800 or quote not in request.text for quote in content.evidence):
+    # A provider may ignore its schema. A substring alone can omit a
+    # qualification, so accept only complete excerpts that were offered.
+    if any(quote not in offered or quote not in request.text for quote in content.evidence):
         raise Unavailable("The explanation contained a quote that could not be verified in the submission.")
     content.evidence = list(dict.fromkeys(content.evidence))
     if any(ord(char) < 32 and char not in "\n\t" for char in content.explanation):

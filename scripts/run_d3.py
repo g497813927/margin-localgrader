@@ -32,7 +32,8 @@ VENDOR_HASHES = {
     "d3_kernels.py": "8f7534ca1e1846ebf7c4c73058002f3be4dbf0d5d426f0815150ae0cbe7677bd",
 }
 MAX_BODY_BYTES = 1_000_000
-MAX_STATE_CHARS = 200_000
+# State is a serialized envelope containing both the assignment and the
+# submission. Bound the entire wire request, then enforce the model budget.
 MAX_QUESTIONS = 32
 DEFAULT_CONTEXT = 32768
 MAX_CONTEXT = 65536
@@ -162,7 +163,7 @@ def validate_request(body):
     if body["model"] not in (MODEL_NAME, REPO_ID):
         raise InvalidRequest()
     state, questions = body["state"], body["questions"]
-    if not isinstance(state, str) or not state.strip() or len(state) > MAX_STATE_CHARS:
+    if not isinstance(state, str) or not state.strip():
         raise InvalidRequest()
     if not isinstance(questions, dict) or not 1 <= len(questions) <= MAX_QUESTIONS:
         raise InvalidRequest()
@@ -297,7 +298,7 @@ def create_app(model, max_context=DEFAULT_CONTEXT, device="cpu"):
             async for chunk in request.stream():
                 raw.extend(chunk)
                 if len(raw) > MAX_BODY_BYTES:
-                    return result({"error": "Request exceeds the local size limit."}, 413)
+                    return result({"error": "The serialized grading request exceeds the local byte size limit; nothing was graded."}, 413)
             body = json.loads(raw)
             state, questions = validate_request(body)
         except Exception:
