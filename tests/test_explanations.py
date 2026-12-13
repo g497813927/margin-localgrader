@@ -745,6 +745,31 @@ def test_large_complete_input_is_rejected_without_truncation_or_network(monkeypa
     assert result["status"] == "unavailable" and "No text was truncated" in result["message"]
 
 
+@pytest.mark.parametrize("context,thinking,locating,output", [
+    (32768, True, False, 4096), (8192, False, False, 768), (8192, True, True, 160),
+])
+def test_chat_reserves_output_and_template_for_the_installed_context(
+        monkeypatch, context, thinking, locating, output):
+    body, _ = issue_request(monkeypatch)
+    request = ExplanationRequest.model_validate(body)
+    seen, _ = mock_ollama(monkeypatch, metadata={
+        "details": {"format": "gguf"},
+        "capabilities": ["completion", "thinking"] if thinking else ["completion"],
+        "model_info": {"qwen.context_length": context},
+    })
+    schema = {"type": "object"}
+    limit = (context - output - explanations.CHAT_TEMPLATE_RESERVE) * explanations.PROMPT_BYTES_PER_TOKEN
+    messages = [{"role": "user", "content": "x" * (limit - explanations._prompt_size([], schema))}]
+    explanations._ollama_content(request, messages, schema, locating=locating)
+    assert seen[-1][1]["options"]["num_predict"] == output
+    assert seen[-1][1]["messages"] == messages
+    seen.clear()
+    messages[0]["content"] += "!"
+    with pytest.raises(explanations._ChatInputRejected, match="reserved for output"):
+        explanations._ollama_content(request, messages, schema, locating=locating)
+    assert [path for path, _ in seen] == ["/api/version", "/api/tags", "/api/show"]
+
+
 def test_source_choices_count_toward_complete_input_budget_before_any_http(monkeypatch):
     data = comparison_payload()
     sentences = [f'Source sentence {index}: ' + 'x' * 95 + '.' for index in range(650)]

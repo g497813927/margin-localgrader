@@ -32,6 +32,10 @@ MAX_CONTEXT = 32768
 MAX_OUTPUT_TOKENS = 768
 MAX_REASONING_OUTPUT_TOKENS = 4096
 MAX_PROMPT_BYTES = 128000
+# The local API reports token counts only after generation. Use a separate
+# estimate for the installed context, including roles and chat template.
+PROMPT_BYTES_PER_TOKEN = 3
+CHAT_TEMPLATE_RESERVE = 256
 MIN_REFERENCE_LOOKUP_CHARS = 8192
 _RECEIPT_KEY = secrets.token_bytes(32)
 _LOCK = threading.Lock()
@@ -307,6 +311,16 @@ def _ollama_content(request, messages, output_schema, *, locating=False):
         output_tokens = MAX_REASONING_OUTPUT_TOKENS if reasoning else MAX_OUTPUT_TOKENS
         if locating:
             output_tokens = 160
+        # Reserve the entire generation allowance before sending any text.
+        # Byte estimates cannot predict every tokenizer, so keep truncation and
+        # context shifting disabled and require a complete stop below.
+        input_tokens = max(0, context_size - output_tokens - CHAT_TEMPLATE_RESERVE)
+        if _prompt_size(messages, output_schema) > input_tokens * PROMPT_BYTES_PER_TOKEN:
+            raise _ChatInputRejected(
+                f"The explanation exceeds the estimated input budget for this {context_size:,}-token "
+                f"local model with {output_tokens:,} tokens reserved for output. Choose a larger "
+                "local context or a shorter reference. No text was truncated. Scores are unchanged."
+            )
         output = _json_request(client, "POST", "/api/chat", limit=256000, body={
             "model": model, "messages": messages, "format": output_schema,
             "stream": False, "think": think, "keep_alive": 0, "truncate": False, "shift": False,
