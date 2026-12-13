@@ -116,6 +116,40 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(test.state.submissionMode,'document');
     assert.equal(get('submission-text').value,'');
   }
+  // Rubric imports belong to both workflows. A click or a programmatic switch
+  // must not invalidate the import, even when the submission is still blank.
+  for (const format of ['json','pdf']) {
+    const {test,get,pending,win}=setup(); test.bindEvents();
+    let finish;
+    const rubric={...test.state.rubric,title:'Incoming rubric'};
+    get('rubric-file').files=[{name:'rubric.'+format,size:1500,text:()=>new Promise(resolve=>{finish=resolve;})}];
+    const reading=get('rubric-file').listeners.get('change')();
+    win.confirm=()=>assert.fail('The shared rubric must finish loading before switching');
+    assert.match(get('rubric-import-status').textContent,/Reading/);
+    assert.equal(get('mode-project').disabled,true);
+    test.selectSubmissionMode('project');
+    assert.equal(test.state.submissionMode,'document');
+    if(format==='json') finish(JSON.stringify(rubric));
+    else respond(pending(),{text:'Imported guidance',warnings:[]});
+    await reading;
+    assert.equal(get('rubric-import-status').textContent,'');
+    assert.equal(get('mode-project').disabled,false);
+    get('mode-project').click();
+    assert.equal(test.state.submissionMode,'project');
+    if(format==='json') assert.equal(test.state.rubric.title,'Incoming rubric');
+    else assert.equal(test.state.rubric.instructions,'Imported guidance');
+  }
+  {
+    const {test,get}=setup(); test.bindEvents();
+    let finish;
+    get('rubric-file').files=[{name:'rubric.json',size:1500,text:()=>new Promise(resolve=>{finish=resolve;})}];
+    const reading=get('rubric-file').listeners.get('change')();
+    get('rubric-title').listeners.get('input')({target:{value:'Keep this edit'}});
+    finish(JSON.stringify({title:'Late import',criteria:[]})); await reading;
+    assert.equal(test.state.rubric.title,'Keep this edit');
+    assert.match(get('global-status').textContent,/edits were kept/);
+    assert.equal(get('mode-project').disabled,false);
+  }
   // Keep keyboard focus actionable even when adding another criterion is disabled.
   {
     const {test,get,requests,focused}=setup(); test.bindEvents();

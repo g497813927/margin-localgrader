@@ -136,6 +136,7 @@
 
   function selectSubmissionMode(mode) {
     if (!["document", "project"].includes(mode) || mode === state.submissionMode) return;
+    if (state.busy && !state.documentImport) return;
     const hasSubmission = $("submission-text").value || $("submission-name").value || state.comparison ||
       state.documentImport || state.project.loading || state.project.files.length ||
       state.vision.busy || state.vision.file || state.vision.prepared;
@@ -670,6 +671,9 @@
 
   function setBusy(busy) {
     state.busy = busy;
+    // A submission import can be cancelled explicitly. Shared work such as a
+    // rubric import must finish before the workflow can invalidate its revision.
+    $("mode-document").disabled = $("mode-project").disabled = busy && !state.documentImport;
     for (const id of ["grade-button", "probe-model", "import-rubric", "rubric-file", "submission-file", "project-file", "clear-submission", "forget-workspace"]) $(id).disabled = busy || !state.initialized;
     $("review-next").disabled = busy;
     $("workspace").setAttribute("aria-busy", String(busy));
@@ -1405,7 +1409,7 @@
     const pageEpoch = state.pageEpoch;
     const detectVisuals = kind === "submission" && (state.visionSettings.auto_detect ?? true) && /\.(pdf|docx)$/i.test(file.name);
     let detected = [], acceptedRevision = null;
-    status(kind === "submission" ? "grading-status" : "model-status", `Reading ${file.name} locally…`);
+    status(kind === "submission" ? "grading-status" : "rubric-import-status", `Reading ${file.name} locally…`);
     try {
       const form = new FormData();
       form.append("file", file);
@@ -1429,14 +1433,14 @@
         invalidate();
         renderRubric();
         announce(`Imported ${file.name} into grading instructions. Define or update the scored criteria below.${data.warnings?.length ? ` ${data.warnings.join(" ")}` : ""}`);
-        status("model-status", "");
       }
     } catch (error) {
       if (state.pageEpoch === pageEpoch && !importing?.signal.aborted) {
         announce(error.message, true);
-        status(kind === "submission" ? "grading-status" : "model-status", "");
+        if (kind === "submission") status("grading-status", "");
       }
     } finally {
+      if (kind === "rubric") status("rubric-import-status", "");
       state.documentImport = null;
       setBusy(false);
     }
@@ -2021,16 +2025,18 @@
       if (!file) return;
       if (file.size > 15 * 1024 * 1024) { announce("This rubric exceeds the 15 MB import limit.", true); return; }
       if (/\.json$/i.test(file.name)) {
-        const revision = state.revision;
+        const revision = state.revision, pageEpoch = state.pageEpoch;
         setBusy(true);
+        status("rubric-import-status", `Reading ${file.name} locally…`);
         try {
           const imported = JSON.parse(await file.text());
-          if (revision !== state.revision) return;
+          if (pageEpoch !== state.pageEpoch) return;
+          if (revision !== state.revision) throw new Error("The workspace changed during import. Your edits were kept. Import the rubric again when ready.");
           state.rubric = normalizeRubric(imported.rubric || imported); state.expandedCriteria.clear(); invalidate(); renderRubric(); announce(`Imported rubric from ${file.name}.`);
           status("grading-status", "");
         }
-        catch (error) { if (revision === state.revision) announce(error instanceof SyntaxError ? "This file is not valid JSON. Choose a rubric JSON file or import a text document." : error.message, true); }
-        finally { setBusy(false); }
+        catch (error) { if (pageEpoch === state.pageEpoch) announce(error instanceof SyntaxError ? "This file is not valid JSON. Choose a rubric JSON file or import a text document." : error.message, true); }
+        finally { status("rubric-import-status", ""); setBusy(false); }
       } else await extractFile(file, "rubric");
     });
     $("export-rubric").addEventListener("click", () => { if (state.rubric) download(`${safeFilename(state.rubric.title)}-rubric.json`, JSON.stringify(state.rubric, null, 2), "application/json"); });
@@ -2074,6 +2080,7 @@
     window.addEventListener("pagehide", () => {
       state.revision += 1;
       state.pageEpoch += 1;
+      status("rubric-import-status", "");
       state.assignmentDetails = ""; $("assignment-details").value = ""; clearAssignmentReference();
       clearProject();
       clearVision();
