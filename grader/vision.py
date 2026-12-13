@@ -80,7 +80,7 @@ def _check_required_runtime(client, metadata):
     if "requires" not in metadata:
         return
     required = metadata["requires"]
-    version = explanations._json_request(client, "GET", "/api/version", limit=32000).get("version")
+    version = explanations.reviewed_runtime_version(client)
     # Fail closed for unknown or prerelease requirements instead of assuming
     # that their multimodal support matches a stable runtime release.
     pattern = r"(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9.-]+)?"
@@ -94,10 +94,6 @@ def _check_required_runtime(client, metadata):
 def _local_vision_model(client, requested):
     # Metadata requests contain only model names; no image is transferred until
     # the daemon and the installed checkpoint have both passed these checks.
-    status = explanations._json_request(client, "GET", "/api/status", limit=32000)
-    cloud = status.get("cloud")
-    if not isinstance(cloud, dict) or cloud.get("disabled") is not True:
-        raise VisionUnavailable("The local Ollama service must report cloud access disabled before receiving images.")
     model, context_size = explanations._installed_model(client, requested)
     metadata = explanations._json_request(client, "POST", "/api/show",
                                           body={"model": model, "verbose": False})

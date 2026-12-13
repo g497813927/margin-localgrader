@@ -21,6 +21,8 @@ from types import MappingProxyType
 
 import httpx
 
+from scripts.run_ollama import REVIEWED_VERSIONS as REVIEWED_OLLAMA_VERSIONS
+
 ROOT = Path(__file__).resolve().parents[1]
 IS_WINDOWS = os.name == "nt"
 PYTHON = ROOT / (".venv/Scripts/python.exe" if IS_WINDOWS else ".venv/bin/python")
@@ -162,7 +164,7 @@ def _probe(runtime_id):
             else:
                 version = _metadata(client, 11435, "/api/version")
                 cloud = _metadata(client, 11435, "/api/status").get("cloud", {})
-                valid = (version.get("version") in {"0.40.3", "0.40.5", "0.40.19"} and isinstance(cloud, dict)
+                valid = (version.get("version") in REVIEWED_OLLAMA_VERSIONS and isinstance(cloud, dict)
                          and cloud.get("disabled") is True and cloud.get("source") in {"env", "both"})
         return "ready" if valid else "occupied"
     except Exception:

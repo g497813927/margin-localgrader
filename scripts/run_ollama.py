@@ -23,10 +23,10 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-# Reviewed against Ollama source 8ae8acb81afba9c3c67adf08190964eb7d1207ef:
+# Reviewed against Ollama source e6d2dbc2842c67bbb5d5c3fa84139e7c226fe694:
 # cloud policy, request logging, local GGUF runner and no-truncation controls.
-TESTED_VERSION = "0.40.19"
-REVIEWED_VERSIONS = ("0.40.3", "0.40.5", "0.40.19")
+TESTED_VERSION = "0.40.22"
+REVIEWED_VERSIONS = ("0.40.3", "0.40.5", "0.40.19", TESTED_VERSION)
 PORT = 11435
 IS_WINDOWS = os.name == "nt"
 MAX_METADATA_BYTES = 65536
@@ -127,7 +127,7 @@ def check_version(binary: Path, environment: dict):
         versions = re.findall(r"(?:client version is|ollama version is)\s+(\S+)",
                               result.stdout + result.stderr)
         if not versions or any(version not in REVIEWED_VERSIONS for version in versions):
-            raise LaunchError("Use a reviewed Ollama runtime (0.40.3, 0.40.5, or 0.40.19) for this launcher. Other versions require a fresh privacy and context-limit review.")
+            raise LaunchError(f"Use a reviewed Ollama runtime ({', '.join(REVIEWED_VERSIONS)}) for this launcher. Other versions require a fresh privacy and context-limit review.")
     except LaunchError:
         raise
     except Exception:
@@ -203,7 +203,7 @@ def stop_owned(process):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ollama", type=Path, help="Existing reviewed Ollama 0.40.3, 0.40.5, or 0.40.19 executable.")
+    parser.add_argument("--ollama", type=Path, help=f"Existing Ollama executable. Reviewed versions include {', '.join(REVIEWED_VERSIONS)}.")
     parser.add_argument("--model-cache", type=Path, default=ROOT / "models/ollama-explanations",
                         help="Project-local model store; starts empty until a model is imported.")
     args = parser.parse_args(argv)

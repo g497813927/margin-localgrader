@@ -67,7 +67,8 @@ def issue_request(monkeypatch, *, data=None, selections=None):
     return body, comparison
 
 
-def mock_ollama(monkeypatch, *, content=None, overrides=None, version="0.40.3", tags=None, metadata=None, error=None, model=DEFAULT_EXPLANATION_MODEL):
+def mock_ollama(monkeypatch, *, content=None, overrides=None, version="0.40.3", tags=None,
+                metadata=None, error=None, model=DEFAULT_EXPLANATION_MODEL, status=None):
     seen, options = [], []
     content = content or {"best_fit_level_id": "some", "explanation": "The mechanism is missing from the excerpt.",
                           "evidence": ["A flood disrupts availability."]}
@@ -82,6 +83,8 @@ def mock_ollama(monkeypatch, *, content=None, overrides=None, version="0.40.3", 
             raise error
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": version})
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json=status if status is not None else {"cloud": {"disabled": True}})
         if request.url.path == "/api/tags":
             return httpx.Response(200, json={"models": tags})
         if request.url.path == "/api/show":
@@ -154,6 +157,57 @@ def test_explicit_installed_model_selection_is_not_replaced_by_new_default(monke
     assert comparison == before
 
 
+@pytest.mark.parametrize("version", ["0.40.6", "0.41.0", "0.40.22-rc1", "0.40.22+custom", None])
+def test_unreviewed_ollama_never_receives_the_submission(monkeypatch, version):
+    body, _ = issue_request(monkeypatch)
+    seen, _ = mock_ollama(monkeypatch, version=version)
+    assert client.post("/api/explain", json=body).json()["status"] == "unavailable"
+    assert [path for path, _ in seen] == ["/api/version"]
+
+
+@pytest.mark.parametrize("status", [
+    {}, {"cloud": None}, {"cloud": {}}, {"cloud": {"disabled": False}},
+    {"cloud": {"disabled": 1}}, {"cloud": {"disabled": "true"}},
+])
+def test_explanation_requires_explicit_cloud_off_before_content(monkeypatch, status):
+    body, comparison = issue_request(monkeypatch)
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, status=status)
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "unavailable" and "cloud access disabled" in result["message"]
+    assert seen == [("/api/version", None), ("/api/status", None)]
+    assert comparison == before and not explanations._LOCK.locked()
+
+
+@pytest.mark.parametrize("model,thinking,effort", [
+    ("qwen4:35b-a3b-q4_K_M", True, "low"),
+    ("qwen4:35b-a3b-q4_k_m", False, False),
+    ("qwen4:35b-a3b-q4_K_M-custom", True, True),
+    ("qwen38-27b:q4_k_m", True, True),
+])
+def test_qwen4_effort_is_scoped_to_the_advisory_call(monkeypatch, model, thinking, effort):
+    data = comparison_payload()
+    data["assignment_details"] = "Reference passage. " * 700 + "Last sentence."
+    body, comparison = issue_request(monkeypatch, data=data)
+    body["settings"] = {"enabled": True, "provider": "ollama", "model": model}
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, version="0.40.22", model=model, metadata={
+        "details": {"format": "gguf"},
+        "capabilities": ["completion", "thinking"] if thinking else ["completion"],
+        "model_info": {"llama.context_length": 32768},
+    })
+    response = client.post("/api/explain", json=body)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    assert response.json()["advisory_only"] is True and comparison == before
+    lookup, review = [payload for path, payload in seen if path == "/api/chat"]
+    assert lookup["think"] is False and lookup["options"]["num_predict"] == 160
+    assert review["think"] == effort
+    assert review["options"]["num_predict"] == (4096 if thinking else 768)
+    assert json.loads(review["messages"][1]["content"])["instructor_context"]["assignment_details"] == data["assignment_details"]
+    for call in (lookup, review):
+        assert call["keep_alive"] == 0 and call["truncate"] is call["shift"] is False
+
+
 @pytest.mark.parametrize("best_fit_id,verdict", [("some", "agree"), ("full", "disagree"), ("none", "disagree"), (None, "uncertain")])
 def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_text(monkeypatch, best_fit_id, verdict):
     body, original = issue_request(monkeypatch)
@@ -168,7 +222,7 @@ def test_complete_local_advisory_flow_preserves_scores_and_separates_untrusted_t
     assert "PRIVATE_THINKING_SENTINEL" not in response.text
     assert body == before
     assert all(entry["result"]["criteria"][0]["points"] == 3 for entry in original["results"])
-    assert [path for path, _ in seen] == ["/api/version", "/api/tags", "/api/show", "/api/chat"]
+    assert [path for path, _ in seen] == ["/api/version", "/api/status", "/api/tags", "/api/show", "/api/chat"]
     assert all(body["text"] not in json.dumps(payload) for _, payload in seen[:-1])
     chat = seen[-1][1]
     assert chat["model"] == "qwen38-27b:q4_k_m"
@@ -712,7 +766,7 @@ def test_shared_installed_model_helper_preserves_two_value_contract(monkeypatch,
     with explanations.httpx.Client(trust_env=False, follow_redirects=False) as transport:
         model, context_size = explanations._installed_model(transport, DEFAULT_EXPLANATION_MODEL)
     assert (model, context_size) == (DEFAULT_EXPLANATION_MODEL, 32768)
-    assert [path for path, _ in seen] == ["/api/version", "/api/tags", "/api/show"]
+    assert [path for path, _ in seen] == ["/api/version", "/api/status", "/api/tags", "/api/show"]
 
 
 @pytest.mark.parametrize("long_field", ["text", "assignment_details"])
@@ -748,7 +802,7 @@ def test_chat_reserves_output_and_template_for_the_installed_context(
     messages[0]["content"] += "!"
     with pytest.raises(explanations._ChatInputRejected, match="reserved for output"):
         explanations._ollama_content(request, messages, schema, locating=locating)
-    assert [path for path, _ in seen] == ["/api/version", "/api/tags", "/api/show"]
+    assert [path for path, _ in seen] == ["/api/version", "/api/status", "/api/tags", "/api/show"]
 
 
 def test_source_choices_count_toward_complete_input_budget_before_any_http(monkeypatch):

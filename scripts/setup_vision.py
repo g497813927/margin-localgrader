@@ -63,7 +63,7 @@ def metadata(client, method, route, payload=None):
 def verify_daemon(client):
     version = metadata(client, "GET", "/api/version").get("version")
     if version not in REVIEWED_VERSIONS:
-        raise SetupError("Use a reviewed Ollama runtime (0.40.3 or 0.40.5); no model was downloaded.")
+        raise SetupError(f"Use a reviewed Ollama runtime ({', '.join(REVIEWED_VERSIONS)}). No model was downloaded.")
     cloud = metadata(client, "GET", "/api/status").get("cloud", {})
     if not isinstance(cloud, dict) or cloud.get("disabled") is not True or cloud.get("source") not in {"env", "both"}:
         raise SetupError("The daemon must confirm OLLAMA_NO_CLOUD=1 before setup.")
