@@ -11,7 +11,6 @@ from .code_review import CODE_REVIEW_GUIDANCE
 import hashlib
 import hmac
 import json
-import re
 import secrets
 import threading
 import time
@@ -19,6 +18,8 @@ from typing import Annotated
 
 import httpx
 from pydantic import Field, StringConstraints, ValidationError
+
+from scripts.run_ollama import REVIEWED_VERSIONS
 
 from . import apple_fm
 from .quote_evidence import constrain_evidence
@@ -167,11 +168,16 @@ def _json_request(client, method, path, *, body=None, limit=2_000_000):
     return value
 
 
-def _installed_model_details(client, requested):
+def reviewed_runtime_version(client):
+    """Apply the launcher's exact version policy before sending local content."""
     version = _json_request(client, "GET", "/api/version", limit=32000).get("version", "")
-    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version) if isinstance(version, str) else None
-    if not match or tuple(map(int, match.groups())) < (0, 40, 3):
-        raise Unavailable("Local Ollama 0.40.3 or later is required for explicit no-truncation controls.")
+    if version not in REVIEWED_VERSIONS:
+        raise Unavailable(f"Use a reviewed local Ollama version ({', '.join(REVIEWED_VERSIONS)}).")
+    return version
+
+
+def _installed_model_details(client, requested):
+    reviewed_runtime_version(client)
     tags = _json_request(client, "GET", "/api/tags").get("models")
     if not isinstance(tags, list):
         raise Unavailable("Could not verify the installed local explanation model.")

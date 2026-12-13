@@ -154,6 +154,14 @@ def test_explicit_installed_model_selection_is_not_replaced_by_new_default(monke
     assert comparison == before
 
 
+@pytest.mark.parametrize("version", ["0.40.6", "0.41.0", "0.40.22-rc1", "0.40.22+custom", None])
+def test_unreviewed_ollama_never_receives_the_submission(monkeypatch, version):
+    body, _ = issue_request(monkeypatch)
+    seen, _ = mock_ollama(monkeypatch, version=version)
+    assert client.post("/api/explain", json=body).json()["status"] == "unavailable"
+    assert [path for path, _ in seen] == ["/api/version"]
+
+
 @pytest.mark.parametrize("model,thinking,effort", [
     ("qwen4:35b-a3b-q4_K_M", True, "low"),
     ("qwen4:35b-a3b-q4_k_m", False, False),

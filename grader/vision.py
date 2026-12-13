@@ -80,7 +80,7 @@ def _check_required_runtime(client, metadata):
     if "requires" not in metadata:
         return
     required = metadata["requires"]
-    version = explanations._json_request(client, "GET", "/api/version", limit=32000).get("version")
+    version = explanations.reviewed_runtime_version(client)
     # Fail closed for unknown or prerelease requirements instead of assuming
     # that their multimodal support matches a stable runtime release.
     pattern = r"(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9.-]+)?"

@@ -164,11 +164,19 @@ def test_untagged_model_uses_verified_installed_latest_name(monkeypatch):
     assert vision.analyze_image(synthetic_image(), "tiny-vision")["model"] == "tiny-vision:latest"
 
 
+@pytest.mark.parametrize("version", ["0.41.1", "0.40.3+local", "0.40.3-rc1", "0.40.6"])
+def test_unreviewed_daemon_never_receives_an_image(monkeypatch, version):
+    seen, _ = mock_ollama(monkeypatch, version=version)
+    with pytest.raises(vision.VisionUnavailable, match="reviewed local Ollama"):
+        vision.analyze_image(synthetic_image(), MODEL)
+    assert [path for path, _ in seen] == ["/api/status", "/api/version"]
+
+
 @pytest.mark.parametrize("required,version,permitted", [
-    ("0.40.3", "0.40.3", True), ("0.40.2", "0.40.3", True), ("0.41.0", "0.41.1", True),
-    ("0.40.3", "0.40.3+local", True), ("0.40.4", "0.40.3", False), ("1.0.0", "0.40.3", False),
+    ("0.40.3", "0.40.3", True), ("0.40.2", "0.40.3", True), ("0.40.19", "0.40.22", True),
+    ("0.40.4", "0.40.3", False), ("1.0.0", "0.40.3", False),
     (None, "0.40.3", False), (True, "0.40.3", False), ("", "0.40.3", False),
-    ("0.40.4-rc1", "0.40.4", False), ("0.40.3", "0.40.3-rc1", False),
+    ("0.40.4-rc1", "0.40.5", False),
 ])
 def test_declared_checkpoint_runtime_requirement_is_checked_before_image_transfer(monkeypatch, required, version, permitted):
     metadata = {"details": {"format": "gguf"}, "capabilities": ["completion", "vision"],
