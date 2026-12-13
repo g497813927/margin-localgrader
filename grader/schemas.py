@@ -17,6 +17,10 @@ SubmissionText = Annotated[
     AfterValidator(_nonblank_submission),
 ]
 
+# Request capacity for assignment prompts and pasted transcripts. Each local
+# model still enforces its complete-input context budget before grading.
+AssignmentDetails = Annotated[str, StringConstraints(max_length=200_000)]
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
@@ -153,7 +157,7 @@ class GradeRequest(StrictModel):
     submission_type: Literal["text", "code"] = "text"
     project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
     submission_name: str = Field(default="Untitled submission", max_length=250)
-    assignment_details: str = Field(default="", max_length=20000)
+    assignment_details: AssignmentDetails = ""
     grading_guidance: str = Field(default="", max_length=12000)
 
     @model_validator(mode="after")
@@ -168,7 +172,7 @@ class CompareRequest(StrictModel):
     submission_type: Literal["text", "code"] = "text"
     project_files: list[ProjectFile] | None = Field(default=None, min_length=1, max_length=200)
     submission_name: str = Field(default="Untitled submission", max_length=250)
-    assignment_details: str = Field(default="", max_length=20000)
+    assignment_details: AssignmentDetails = ""
     grading_guidance: str = Field(default="", max_length=12000)
 
     @model_validator(mode="after")
@@ -199,6 +203,20 @@ class ExplanationSettings(StrictModel):
     def local_model_name(cls, value):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", value) or "://" in value:
             raise ValueError("Use the name of an installed local Ollama model.")
+        return value
+
+
+class AssignmentReferenceRequest(StrictModel):
+    assignment_details: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=200_000)]
+    model: str = Field(default=DEFAULT_EXPLANATION_MODEL, min_length=1, max_length=200)
+
+    _local_model = field_validator("model")(ExplanationSettings.local_model_name.__func__)
+
+    @field_validator("assignment_details")
+    @classmethod
+    def nonblank_reference(cls, value):
+        if not value.strip():
+            raise ValueError("Add assignment details or a transcript before preparing a reference.")
         return value
 
 
@@ -246,7 +264,7 @@ class ExplanationRequest(StrictModel):
     rubric: Rubric
     text: SubmissionText
     submission_type: Literal["text", "code"] = "text"
-    assignment_details: str = Field(default="", max_length=20000)
+    assignment_details: AssignmentDetails = ""
     grading_guidance: str = Field(default="", max_length=12000)
     criterion_id: str = Field(min_length=1, max_length=64)
     decisions: list[ExplanationDecision] = Field(min_length=2, max_length=8)

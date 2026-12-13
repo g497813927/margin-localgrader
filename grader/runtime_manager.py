@@ -148,7 +148,7 @@ def _probe(runtime_id):
                 health = _metadata(client, 1238, "/health")
                 valid = (health.get("ok") is True and health.get("model") == "d3-mini"
                          and health.get("revision") == D3_REVISION and health.get("text_only") is True
-                         and health.get("device") == D3_DEVICE and health.get("max_context") == 8192)
+                         and health.get("device") == D3_DEVICE and health.get("max_context") == 32768)
             elif runtime_id == "vega":
                 health = _metadata(client, 1239, "/health")
                 valid = (health.get("ok") is True and health.get("model") == "laya-vega"

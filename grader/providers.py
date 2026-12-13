@@ -167,7 +167,7 @@ def _check_complete_input(agent, state: str, questions: dict, max_context: int) 
         )
         if truncation["truncated"] or len(markers) != stats["options"]:
             available = truncation["state_tokens_used"]
-            raise LocalInputError(f"This submission has {state_tokens} tokens; criterion {question_id!r} leaves room for {available} within Laya's {max_context}-token context. Shorten the submission or rubric. Nothing was silently truncated or graded.")
+            raise LocalInputError(f"The combined assignment details, rubric context, guidance, and submission use {state_tokens} tokens; criterion {question_id!r} leaves room for {available} within Laya's {max_context}-token context. Shorten the assignment reference (for example, use a concise transcript summary), submission, or rubric, or choose a model with a larger context. Nothing was silently truncated or graded.")
         if stats["tokens_per_option"] is not None:
             raise LocalInputError(f"Criterion {question_id!r} would truncate rubric levels. Use fewer or shorter levels.")
     return head_budget

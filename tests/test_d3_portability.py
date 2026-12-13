@@ -33,11 +33,33 @@ def test_cli_device_default_matches_available_platform_family(monkeypatch, platf
     monkeypatch.setattr(run_d3, "silence_process", nullcontext)
     calls = []
     def load(path, chosen_device, max_context):
-        calls.append(chosen_device)
+        calls.append((chosen_device, max_context))
         raise KeyboardInterrupt
     monkeypatch.setattr(run_d3, "load_runtime", load)
     assert run_d3.main([]) == 0
-    assert calls == [device]
+    assert calls == [(device, 32768)]
+
+
+@pytest.mark.parametrize("size", [256, 8192, 32768, 65536])
+def test_context_budget_accepts_supported_local_sizes(size):
+    run_d3.validate_context(size, 262144)
+
+
+@pytest.mark.parametrize("size,capacity", [
+    (255, 262144), (65537, 262144), (True, 262144), ("32768", 262144),
+    (32768, 8192), (32768, None), (32768, True),
+])
+def test_context_budget_rejects_invalid_or_checkpoint_incompatible_sizes(size, capacity):
+    with pytest.raises(ValueError, match="fit the local checkpoint"):
+        run_d3.validate_context(size, capacity)
+
+
+@pytest.mark.parametrize("size", ["255", "65537"])
+def test_cli_rejects_context_outside_local_bounds_before_loading(monkeypatch, size):
+    monkeypatch.setattr(run_d3, "load_runtime", lambda *_: pytest.fail("Invalid context must not load a model"))
+    with pytest.raises(SystemExit) as error:
+        run_d3.main(["--max-context", size])
+    assert error.value.code == 2
 
 
 def test_current_platform_native_flush_is_available():

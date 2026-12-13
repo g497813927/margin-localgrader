@@ -32,8 +32,11 @@ VENDOR_HASHES = {
     "d3_kernels.py": "8f7534ca1e1846ebf7c4c73058002f3be4dbf0d5d426f0815150ae0cbe7677bd",
 }
 MAX_BODY_BYTES = 1_000_000
-MAX_STATE_CHARS = 200_000
+# State is a serialized envelope containing both the assignment and the
+# submission. Bound the entire wire request, then enforce the model budget.
 MAX_QUESTIONS = 32
+DEFAULT_CONTEXT = 32768
+MAX_CONTEXT = 65536
 
 
 class InvalidRequest(ValueError):
@@ -113,12 +116,20 @@ def verify_local_sources(model_dir):
     return root
 
 
+def validate_context(max_context, capacity=MAX_CONTEXT):
+    if (type(max_context) is not int or not 256 <= max_context <= MAX_CONTEXT
+            or type(capacity) is not int or max_context > capacity):
+        raise ValueError("Context must be between 256 and 65536 tokens and fit the local checkpoint.")
+
+
 def load_runtime(model_dir, device, max_context):
     """Import only reviewed local code; use the official prediction implementation."""
     configure_offline()
     root = verify_local_sources(model_dir)
-    if device not in {"mps", "cpu"} or not 256 <= max_context <= 8192:
+    if device not in {"mps", "cpu"}:
         raise ValueError("Unsupported device or context budget.")
+    metadata = json.loads((root / "config.json").read_text())
+    validate_context(max_context, metadata.get("text_config", metadata).get("max_position_embeddings"))
     from grader.dependency_pins import pinned_version
     try:
         expected_version = pinned_version(ROOT / "requirements-candidates.txt", "transformers")
@@ -152,7 +163,7 @@ def validate_request(body):
     if body["model"] not in (MODEL_NAME, REPO_ID):
         raise InvalidRequest()
     state, questions = body["state"], body["questions"]
-    if not isinstance(state, str) or not state.strip() or len(state) > MAX_STATE_CHARS:
+    if not isinstance(state, str) or not state.strip():
         raise InvalidRequest()
     if not isinstance(questions, dict) or not 1 <= len(questions) <= MAX_QUESTIONS:
         raise InvalidRequest()
@@ -254,12 +265,13 @@ def infer_complete(model, state, questions, max_context):
     return safe_result(model.respond(prepared, probabilities, tokens), questions)
 
 
-def create_app(model, max_context=8192, device="cpu"):
+def create_app(model, max_context=DEFAULT_CONTEXT, device="cpu"):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
     from starlette.concurrency import run_in_threadpool
     from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+    validate_context(max_context)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
     lock = threading.Lock()
@@ -286,7 +298,7 @@ def create_app(model, max_context=8192, device="cpu"):
             async for chunk in request.stream():
                 raw.extend(chunk)
                 if len(raw) > MAX_BODY_BYTES:
-                    return result({"error": "Request exceeds the local size limit."}, 413)
+                    return result({"error": "The serialized grading request exceeds the local byte size limit; nothing was graded."}, 413)
             body = json.loads(raw)
             state, questions = validate_request(body)
         except Exception:
@@ -314,11 +326,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=ROOT / "models/d3-mini")
     parser.add_argument("--device", choices=("cpu", "mps"), default="mps" if sys.platform == "darwin" else "cpu")
-    parser.add_argument("--max-context", type=int, default=8192)
+    parser.add_argument("--max-context", type=int, default=DEFAULT_CONTEXT,
+                        help="Complete-input token budget (256 to 65536); larger values need more memory.")
     parser.add_argument("--port", type=int, default=1238)
     args = parser.parse_args(argv)
-    if not 1024 <= args.port <= 65535 or not 256 <= args.max_context <= 8192:
-        parser.error("Use a port from 1024 to 65535 and a context budget from 256 to 8192.")
+    if not 1024 <= args.port <= 65535 or not 256 <= args.max_context <= MAX_CONTEXT:
+        parser.error("Use a port from 1024 to 65535 and a context budget from 256 to 65536.")
     configure_offline()
     print("Verifying and loading local d3-mini. Runtime and request output are disabled.", flush=True)
     try:

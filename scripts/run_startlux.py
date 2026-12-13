@@ -326,6 +326,12 @@ def serve_wrapper(directory, port, backend_port, context_size):
             self.send_json(status, payload)
 
     class QuietServer(HTTPServer):
+        allow_reuse_address = False
+
+        def server_bind(self):
+            configure_listener(self.socket)
+            super().server_bind()
+
         def handle_error(self, request, client_address):
             pass
 
@@ -374,12 +380,16 @@ def stop_process(process):
             process.wait(timeout=10)
 
 
+def configure_listener(listener):
+    # Winsock permits concurrent listeners with SO_REUSEADDR. Check and
+    # acquire the wrapper port using the same policy on each platform.
+    option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+    listener.setsockopt(socket.SOL_SOCKET, option, 1)
+
+
 def check_port(port):
-    # Match HTTPServer/llama.cpp restart behavior: old TIME_WAIT connections
-    # must not block preflight, while an active listener must still fail bind.
-    # SO_REUSEPORT is deliberately not enabled.
     with socket.socket() as check:
-        check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        configure_listener(check)
         check.bind(("127.0.0.1", port))
 
 
@@ -392,7 +402,8 @@ def main():
     parser.add_argument("--llama-server", type=Path)
     parser.add_argument("--port", type=int, default=1236)
     parser.add_argument("--backend-port", type=int, default=1237)
-    parser.add_argument("--ctx-size", type=int, default=16384)
+    parser.add_argument("--ctx-size", type=int, default=32768,
+                        help="Complete-input token budget (256 to 65536); larger values need more memory.")
     parser.add_argument("--check-only", action="store_true", help="Verify local files without starting either server.")
     parser.add_argument("--_serve-wrapper", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
