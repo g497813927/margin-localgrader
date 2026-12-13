@@ -5,6 +5,7 @@ const { webcrypto } = require('node:crypto');
 const original = fs.readFileSync(require('node:path').join(__dirname, '../grader/static/app.js'), 'utf8').replace(/\r\n/g, '\n');
 function setup() {
   const elements = new Map(), windowEvents = new Map();
+  let focused;
   class Element {
     constructor(tagName = 'div') { this.tagName = tagName; this.value = ''; this._text = ''; this.hidden = false; this.children = []; this.listeners = new Map(); this.classList = { add(){}, remove(){}, toggle(){} }; this.parentElement = { classList: this.classList }; }
     set id(value) { this._id = value; elements.set(value, this); } get id() { return this._id; }
@@ -16,13 +17,13 @@ function setup() {
     querySelectorAll(selector) { return this.children.flatMap(item => [(selector.startsWith('.') ? (item.className || '').split(' ').includes(selector.slice(1)) : item.tagName === selector) ? item : null, ...item.querySelectorAll(selector)]).filter(Boolean); }
     get lastElementChild() { return this.children.at(-1) || null; }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-    focus() {} select() {} click() { return this.listeners.get('click')?.(); } remove() {} scrollIntoView() {} checkValidity() { return true; } setCustomValidity() {}
+    focus() { focused = this; } select() {} click() { return this.listeners.get('click')?.(); } remove() {} scrollIntoView() {} checkValidity() { return true; } setCustomValidity() {}
   }
   const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
   let pending; const requests = [], timeoutDelays = [];
   const context = vm.createContext({
     document: { getElementById: get, createElement: tag => new Element(tag), querySelector: () => new Element(), querySelectorAll: () => [], body: new Element() },
-    window: { addEventListener: (name, fn) => windowEvents.set(name, fn), matchMedia: () => ({ matches: true }) },
+    window: { addEventListener: (name, fn) => windowEvents.set(name, fn), matchMedia: () => ({ matches: true }), confirm: () => true },
     fetch: (url, options) => new Promise(resolve => { pending = { url, options, resolve }; requests.push(pending); }),
     FormData: class { constructor(){this.values=new Map();} append(key,value){this.values.set(key,value);} get(key){return this.values.get(key);} }, URL, Blob, AbortController, setTimeout:(callback,delay,...args)=>{timeoutDelays.push(delay);return setTimeout(callback,delay,...args);}, clearTimeout, setInterval, clearInterval, crypto: webcrypto
   });
@@ -34,12 +35,246 @@ function setup() {
   test.state.explanationSettings={enabled:false,model:'qwen38-27b:q4_k_m'};
   test.state.initialized = true;
   const result = {total:9,max_points:9,criteria:[{id:'c',name:'Reasoning',points:9,max_points:9}],rubric:test.state.rubric,submission_name:'Synthetic student',assignment_details:'Synthetic assignment',grading_guidance:'Supportive guidance used for this grade'};
-  return { test, get, windowEvents, result, requests, timeoutDelays, pending:()=>pending };
+  return { test, get, windowEvents, result, requests, timeoutDelays, pending:()=>pending,
+    win: context.window, focused: () => focused };
 }
 function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,preset_id:null,settings:test.modelSettings(settings)}; }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  // Opening settings is a view change only. Dismissal returns keyboard focus
+  // and an in-flight status check must not start a hidden polling loop.
+  {
+    const {test,get,pending,requests,focused}=setup();
+    get('model-settings').hidden=get('explanation-settings').hidden=true;
+    test.bindEvents();
+    const before=JSON.stringify(test.workspaceSnapshot());
+    get('model-settings-toggle').click();
+    assert.equal(get('model-settings').hidden,false);
+    assert.equal(get('model-settings-toggle').getAttribute('aria-expanded'),'true');
+    assert.equal(pending().url,'/api/runtimes');
+    get('explanation-settings-toggle').click();
+    assert.equal(get('model-settings').hidden,true);
+    assert.equal(get('model-settings-toggle').getAttribute('aria-expanded'),'false');
+    assert.equal(get('explanation-settings').hidden,false);
+    respond(pending(),{services:[]}); await tick();
+    assert.ok(!test.state.runtimeTimer);
+    get('explanation-settings').listeners.get('keydown')({key:'Escape'});
+    assert.equal(get('explanation-settings').hidden,true);
+    assert.equal(focused(),get('explanation-settings-toggle'));
+    assert.equal(JSON.stringify(test.workspaceSnapshot()),before);
+    assert.equal(requests.length,1);
+  }
+  // Opening with Enter or Space leaves focus on the button, outside the panel.
+  for (const panel of ['model-settings', 'explanation-settings']) {
+    const {test,get,focused,requests}=setup();
+    get('model-settings').hidden=get('explanation-settings').hidden=true;
+    test.bindEvents();
+    const toggle=get(panel+'-toggle');
+    toggle.focus();
+    toggle.click();
+    const keydown=toggle.listeners.get('keydown');
+    keydown({key:'Tab'});
+    keydown({key:'Escape',defaultPrevented:true});
+    keydown({key:'Escape',isComposing:true});
+    assert.equal(get(panel).hidden,false);
+    keydown({key:'Escape'});
+    assert.equal(get(panel).hidden,true);
+    assert.equal(toggle.getAttribute('aria-expanded'),'false');
+    assert.equal(focused(),toggle);
+    assert.equal(requests.length,panel==='model-settings'?1:0);
+    for (const request of requests) respond(request,{services:[]});
+    await tick();
+    assert.ok(!test.state.runtimeTimer);
+  }
+  // Aborting a mode change must preserve the current submission.
+  {
+    const {test,get,win,requests}=setup(); test.bindEvents();
+    get('submission-text').value='Synthetic draft';
+    win.confirm=()=>false;
+    get('mode-project').click();
+    assert.equal(test.state.submissionMode,'document');
+    assert.equal(get('submission-text').value,'Synthetic draft');
+    win.confirm=()=>true;
+    get('mode-project').click();
+    assert.equal(test.state.submissionMode,'project');
+    assert.equal(get('submission-text').value,'');
+    assert.equal(get('submission-counts').hidden,true);
+    assert.equal(requests.length,0);
+  }
+  // Empty text does not mean the user has no work in progress.
+  for (const kind of ['document','project','visual']) {
+    const {test,get,pending,win}=setup(); test.bindEvents();
+    const project=kind==='project';
+    if(project) test.selectSubmissionMode('project');
+    const file={name:project?'sample.zip':kind==='visual'?'chart.png':'sample.pdf',size:100};
+    const importing=project?test.extractProject(file):test.extractFile(file,'submission');
+    const request=pending();
+    let prompts=0;
+    const next=project?'document':'project';
+    win.confirm=()=>{prompts+=1;return false;};
+    test.selectSubmissionMode(next);
+    assert.equal(prompts,1,kind);
+    assert.notEqual(test.state.submissionMode,next);
+    assert.equal(request.options.signal.aborted,false);
+    win.confirm=()=>true;
+    test.selectSubmissionMode(next);
+    assert.equal(test.state.submissionMode,next);
+    assert.equal(request.options.signal.aborted,true);
+    respond(request,{text:'Late result',files:[],warnings:[]});
+    await importing;
+    assert.equal(get('submission-text').value,'');
+    assert.equal(test.state.documentImport,null);
+    assert.equal(test.state.vision.file,null);
+    assert.equal(test.state.project.files.length,0);
+    assert.equal(get('global-status').hidden,true);
+  }
+  {
+    const {test,get,win}=setup();
+    test.state.vision.file={name:'selected.png',size:100};
+    win.confirm=()=>false;
+    test.selectSubmissionMode('project');
+    assert.equal(test.state.vision.file.name,'selected.png');
+    assert.equal(test.state.submissionMode,'document');
+    assert.equal(get('submission-text').value,'');
+  }
+  // Rubric imports belong to both workflows. A click or a programmatic switch
+  // must not invalidate the import, even when the submission is still blank.
+  for (const format of ['json','pdf']) {
+    const {test,get,pending,win}=setup(); test.bindEvents();
+    let finish;
+    const rubric={...test.state.rubric,title:'Incoming rubric'};
+    get('rubric-file').files=[{name:'rubric.'+format,size:1500,text:()=>new Promise(resolve=>{finish=resolve;})}];
+    const reading=get('rubric-file').listeners.get('change')();
+    win.confirm=()=>assert.fail('The shared rubric must finish loading before switching');
+    assert.match(get('rubric-import-status').textContent,/Reading/);
+    assert.equal(get('mode-project').disabled,true);
+    test.selectSubmissionMode('project');
+    assert.equal(test.state.submissionMode,'document');
+    if(format==='json') finish(JSON.stringify(rubric));
+    else respond(pending(),{text:'Imported guidance',warnings:[]});
+    await reading;
+    assert.equal(get('rubric-import-status').textContent,'');
+    assert.equal(get('mode-project').disabled,false);
+    get('mode-project').click();
+    assert.equal(test.state.submissionMode,'project');
+    if(format==='json') assert.equal(test.state.rubric.title,'Incoming rubric');
+    else assert.equal(test.state.rubric.instructions,'Imported guidance');
+  }
+  {
+    const {test,get}=setup(); test.bindEvents();
+    let finish;
+    get('rubric-file').files=[{name:'rubric.json',size:1500,text:()=>new Promise(resolve=>{finish=resolve;})}];
+    const reading=get('rubric-file').listeners.get('change')();
+    get('rubric-title').listeners.get('input')({target:{value:'Keep this edit'}});
+    finish(JSON.stringify({title:'Late import',criteria:[]})); await reading;
+    assert.equal(test.state.rubric.title,'Keep this edit');
+    assert.match(get('global-status').textContent,/edits were kept/);
+    assert.equal(get('mode-project').disabled,false);
+  }
+  // Keep keyboard focus actionable even when adding another criterion is disabled.
+  {
+    const {test,get,requests,focused}=setup(); test.bindEvents();
+    get('submission-text').value='Synthetic draft';
+    const rubric=test.state.rubric;
+    rubric.criteria=Array.from({length:34},(_,i)=>({...rubric.criteria[0],id:'item'+i}));
+    get('rubric-file').files=[{name:'large.json',size:20000,text:async()=>JSON.stringify(rubric)}];
+    await get('rubric-file').listeners.get('change')();
+    await test.grade();
+    for (const excess of [2,1]) {
+      assert.equal(get('criteria-editor').children.length,32+excess);
+      const card=get('criteria-editor').children[32];
+      assert.equal(card.open,true);
+      assert.equal(focused(),card.querySelector('.remove-criterion'));
+      assert.equal(get('add-criterion').disabled,true);
+      focused().click();
+    }
+    assert.equal(focused(),get('criteria-editor').lastElementChild.querySelector('.criterion-summary'));
+    assert.equal(test.state.rubric.criteria.length,32);
+    assert.equal(requests.length,0);
+  }
+  // Reveal invalid fields even when a criterion was collapsed before grading.
+  {
+    const {test,get,requests,focused}=setup(); test.bindEvents();
+    get('submission-text').value='Synthetic draft';
+    get('add-criterion').click();
+    const card=get('criteria-editor').lastElementChild;
+    assert.equal(card.open,true);
+    card.open=false;
+    await test.grade();
+    const description=card.querySelector('.criterion-description');
+    assert.equal(card.open,true);
+    assert.equal(focused(),description);
+    assert.match(get('global-status').textContent,/Describe what/);
+    description.value='Explain a concept.'; description.listeners.get('input')();
+    assert.equal(get('global-status').hidden,true);
+    assert.equal(requests.length,0);
+  }
+  // A zero is an explicit instructor score. Unset and invalid inputs stay
+  // pending. Shared warnings should appear once without changing the export.
+  {
+    const {test,get,result,pending,focused}=setup(); test.bindEvents();
+    const studentText='Synthetic draft';
+    test.state.assignmentDetails='Shared reference';
+    test.state.gradingGuidance='Shared guidance';
+    get('submission-text').value=studentText;
+    const comparison={results:[
+      {label:'Model A',ok:true,result:{...result,warnings:['Shared notice','Specific notice']}},
+      {label:'Model B',ok:true,result:{...result,warnings:['Shared notice']}}
+    ],comparison:[{id:'c',disagrees:false}],warnings:[]};
+    const original=JSON.stringify(comparison);
+    const grading=test.grade(); respond(pending(),comparison); await grading;
+    const content=get('results-content'),progress=get('review-progress');
+    assert.equal(get('jump-review').hidden,false);
+    assert.equal(focused(),get('results-heading'));
+    assert.equal(progress.max,1);
+    assert.equal(progress.value,0);
+    assert.equal(content.textContent.split('Shared notice').length,2);
+    assert.match(content.querySelector('.comparison-total').textContent,/Specific notice/);
+    get('next-unscored').click();
+    assert.equal(focused(),content.querySelector('.result-card').querySelector('h3'));
+    const score=content.querySelector('.review-controls').querySelector('input');
+    for (const [value,confirmed] of [['0',true],['10',false],['',false],['5',true]]) {
+      score.value=value; score.listeners.get('input')();
+      assert.equal(progress.value,Number(confirmed));
+      assert.equal(get('next-unscored').hidden,confirmed);
+      assert.equal(get('final-total').textContent,confirmed?value:'—');
+    }
+    assert.equal(JSON.stringify(comparison),original);
+    assert.deepEqual(JSON.parse(JSON.stringify(test.exportResult().results)),comparison.results);
+    get('review-next').click();
+    assert.equal(get('results-section').hidden,true);
+    assert.equal(get('jump-review').hidden,true);
+    assert.equal(content.children.length,0);
+    assert.equal(get('submission-text').value,'');
+    assert.equal(focused(),get('submission-text'));
+    assert.equal(test.state.assignmentDetails,'Shared reference');
+    assert.equal(test.state.gradingGuidance,'Shared guidance');
+    assert.equal(test.state.rubric.title,'Synthetic rubric');
+  }
+  // A subset may report the same caveat even when the other models do not.
+  {
+    const {test,get,result}=setup();
+    const entries=[
+      {label:'Model A',ok:true,result:{...result,warnings:['Subset warning','Subset warning','One-off','One-off']}},
+      {label:'Model B',ok:false,error:'Unavailable'},
+      {label:'Model C',ok:true,result:{...result,warnings:['Different warning']}},
+      {label:'Model D',ok:true,result:{...result,warnings:['Subset warning']}},
+    ];
+    const original=JSON.stringify(entries);
+    test.state.result=result;
+    test.state.comparison={results:entries,comparison:[{id:'c',disagrees:false}]};
+    test.renderResults();
+    const content=get('results-content'), cards=content.querySelectorAll('.comparison-total');
+    assert.equal(content.querySelectorAll('.shared-model-warning').length,1);
+    assert.equal(content.querySelector('.warning-sources').textContent,'Reported by Model A, Model D');
+    assert.equal(content.textContent.split('Subset warning').length,2);
+    assert.equal(cards[0].querySelectorAll('.model-warning').length,1);
+    assert.equal(cards[0].querySelector('.model-warning').textContent,'One-off');
+    assert.match(cards[1].textContent,/Unavailable/);
+    assert.equal(cards[2].querySelector('.model-warning').textContent,'Different warning');
+    assert.equal(JSON.stringify(entries),original);
+  }
   // Clearing the shared server cache is independent of form inputs and scores.
   {
     const {test,get,result,pending,requests}=setup(); test.bindEvents();
@@ -273,7 +508,8 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.match(original,/System One · local decision server/);
     assert.match(html,/Find a local decision model/);
     assert.doesNotMatch(html + original,/CS2|first-year|Try a sample|sample-essay|const SAMPLE|A university is considering software/,'The public UI contains no course policy or sample essay flow');
-    assert.match(html,/optional · editable/);
+    assert.match(html, /id="guidance-state" class="optional">Optional</);
+    assert.doesNotMatch(html, /<textarea id="grading-guidance"[^>]*(?:readonly|disabled)/);
     assert.doesNotMatch(html,/id="model-card-[abcd]"/);
     const guidanceDetails=html.match(/<details\b([^>]*)>\s*<summary>Instructor grading guidance[\s\S]*?<\/details>/);
     assert.ok(guidanceDetails,'Instructor guidance remains in a native expandable details section');

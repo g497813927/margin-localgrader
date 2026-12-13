@@ -8,25 +8,52 @@
   <meta name="description" content="A private, local workspace for grading text against your own rubric.">
   <title>Margin · Local rubric grader</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/workspace.css">
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body id="top">
   <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <svg class="icon-definitions" aria-hidden="true" width="0" height="0">
+    <symbol id="i-lock" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6a10 10 0 0 0-10-2v15a11 11 0 0 1 10 2 11 11 0 0 1 10-2V4a10 10 0 0 0-10 2v15"/></symbol>
+    <symbol id="i-models" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4z M8 9h8 M8 13h5"/></symbol>
+    <symbol id="i-document" viewBox="0 0 24 24"><path d="M6 2h8l5 5v15H5V2h1 M13 2v6h6 M9 12h6 M9 16h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5 M17 7l5 5-5 5 M14 4l-4 16"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3 M7 8l5-5 5 5 M4 15v5h16v-5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v13 M7 11l5 5 5-5 M4 15v5h16v-5"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M4 12h14m-5-5 5 5-5 5M21 6v12"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14 M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12 M3 5h1M3 12h1M3 19h1"/></symbol>
+  </svg>
   <header class="site-header">
-    <a class="brand" href="/" aria-label="Margin home"><span class="brand-mark" aria-hidden="true">m<span>·</span></span><span>margin<span class="brand-subtitle">LOCAL RUBRIC GRADER</span></span></a>
-    <div class="header-right"><span class="privacy-badge"><span class="status-dot" aria-hidden="true"></span>On your machine</span><a class="text-link" href="#model-settings">Model settings <span aria-hidden="true">↗</span></a></div>
+    <a class="brand" href="#top" aria-label="Margin, back to top"><span class="brand-mark" aria-hidden="true">m<span>·</span></span><span>margin</span></a>
+    <div class="header-right">
+      <span class="privacy-badge" title="Documents and model requests stay on this computer"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg> Local only</span>
+      <a class="text-link" href="/setup" target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg> Setup guide</a>
+    </div>
   </header>
-
   <main>
-    <section class="intro" aria-labelledby="page-title">
-      <div><p class="eyebrow">YOUR RUBRIC. YOUR JUDGMENT.</p><h1 id="page-title">Make room for<br><em>thoughtful grading.</em></h1><p class="intro-copy">Turn your criteria into a consistent first pass.<br>Read, review, and keep the final decision yours.</p></div>
-      <aside class="privacy-note"><span class="note-icon" aria-hidden="true">⌁</span><p><strong>A little more private.</strong>Your text, images, and rubric stay on this computer. Review image descriptions before sending them to your local decision models.</p><span class="note-foot">NO CLOUD INFERENCE · NO ACCOUNT</span></aside>
-    </section>
-
-    <details id="model-settings" class="settings-panel">
-      <summary><span class="settings-title"><span aria-hidden="true">⚙</span> Model workspace <span id="provider-summary" class="muted">Loading settings…</span></span><span class="settings-action">Configure <span aria-hidden="true">⌄</span></span></summary>
+    <div class="workspace-heading">
+      <h1 id="page-title">Grading workspace</h1>
+      <div class="settings-shortcuts" role="group" aria-label="Local settings">
+        <button id="model-settings-toggle" class="settings-toggle" type="button" aria-controls="model-settings" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-models"></use></svg> Models <span id="enabled-count" class="setting-value">…</span><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg>
+        </button>
+        <button id="explanation-settings-toggle" class="settings-toggle" type="button" aria-controls="explanation-settings" aria-expanded="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-note"></use></svg> Explanations <span id="review-timing" class="setting-value">…</span><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg>
+        </button>
+      </div>
+    </div>
+    <section id="model-settings" class="settings-panel" aria-labelledby="models-title" hidden>
+      <div class="settings-heading">
+        <h2 id="models-title">Model workspace</h2><span id="provider-summary" class="muted">Loading settings…</span>
+        <button type="button" id="close-model-settings" class="close-settings" aria-label="Close model settings"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </div>
       <div class="settings-content model-workspace-content">
-        <div class="workspace-config-header"><div><h3>Model workspace</h3><p class="field-help">Choose up to eight local decision models. Enable the ones to grade with, and arrange their display order.</p></div><a class="text-link" href="/setup" target="_blank" rel="noopener">Local setup guide ↗</a></div>
+        <p class="field-help">Choose up to eight local decision models. Enable the ones to grade with and arrange their display order.</p>
         <section class="model-picker" aria-labelledby="model-picker-label">
           <label id="model-picker-label" for="model-search">Find a local decision model</label>
           <input id="model-search" type="search" placeholder="Search local presets or your configured model names…" aria-controls="model-search-results" autocomplete="off">
@@ -56,10 +83,13 @@
         <button id="forget-workspace" class="text-button forget-button" type="button">Clear this page, start a blank rubric, and restore model defaults</button>
         <p id="model-status" class="inline-status" role="status" aria-live="polite"></p>
       </div>
-    </details>
-
-    <details id="explanation-settings" class="settings-panel">
-      <summary><span class="settings-title">Local explanation review <span id="explanation-provider-summary" class="muted">Local only</span></span><span class="settings-action">Configure <span aria-hidden="true">⌄</span></span></summary>
+      <button id="done-model-settings" class="button button-secondary done-settings" type="button">Done</button>
+    </section>
+    <section id="explanation-settings" class="settings-panel" aria-labelledby="explanations-title" hidden>
+      <div class="settings-heading">
+        <h2 id="explanations-title">Local explanation review</h2><span id="explanation-provider-summary" class="muted">Local only</span>
+        <button type="button" id="close-explanation-settings" class="close-settings" aria-label="Close explanation settings"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      </div>
       <div class="settings-content">
         <div class="field"><label class="explanation-toggle" for="explanation-enabled"><input id="explanation-enabled" type="checkbox" checked> Review disagreements and unanimous deductions</label><p class="field-help">Runs after grading when at least two enabled models all return assigned levels and either disagree or agree below full credit. The local model explains a shared deduction or suggests the best-fit existing rubric level for a disagreement. This advice never changes model or instructor scores.</p></div>
         <div class="field"><label for="explanation-timing">Start explanations for new grades</label><select id="explanation-timing"><option value="automatic">Automatically</option><option value="on-request">On request</option></select><p class="field-help">Choose On request to review the scores first and ask for an explanation on individual criteria.</p></div>
@@ -71,14 +101,33 @@
         </div>
         <div id="ollama-explanation-field" class="field"><label for="explanation-model">Installed Ollama model</label><datalist id="explanation-examples"><option value="qwen38-27b:q4_k_m"></option><option value="qwen4:35b-a3b-q4_K_M"></option></datalist><input id="explanation-model" list="explanation-examples" type="text" value="qwen38-27b:q4_k_m" placeholder="qwen38-27b:q4_k_m" spellcheck="false"><p class="field-help">Enter the exact tag installed on the local Ollama service at http://127.0.0.1:11435. Suggestions are examples. No downloads or remote fallback. Explanations can take longer than grading and appear as they finish. <a href="/setup#ollama" target="_blank" rel="noopener">Local explanation setup</a>.</p></div>
       </div>
-    </details>
-
+      <button id="done-explanation-settings" class="button button-secondary done-settings" type="button">Done</button>
+    </section>
+    <nav class="workspace-jumps" aria-label="Jump to grading section">
+      <a href="#assignment-panel">Assignment</a>
+      <a href="#rubric-heading">Rubric</a>
+      <a href="#submission-heading">Submission</a>
+      <a id="jump-review" href="#results-heading" hidden>Review</a>
+    </nav>
     <div id="global-status" class="global-status" role="status" aria-live="polite" hidden></div>
-    <section class="panel assignment-panel" aria-labelledby="assignment-heading">
-      <div class="assignment-intro"><p class="step-label">SHARED CONTEXT</p><h2 id="assignment-heading">The assignment</h2><p class="panel-description">Give all models the same task context.<br>Kept when you move to the next student.</p></div>
-      <div class="assignment-fields">
-        <div class="field"><label for="assignment-details">Assignment details <span class="optional">optional</span></label><textarea id="assignment-details" rows="5" aria-describedby="assignment-char-count assignment-help" placeholder="Paste the assignment prompt, requirements, reference context, or video transcript/subtitles here…"></textarea><p id="assignment-char-count" class="field-help assignment-counter">0 / 200,000 characters</p><p id="assignment-help" class="field-help">Assignment details, rubric, and submission must fit each model's context window. For long transcripts, prepare and review a shorter reference below. Nothing is cut or saved automatically.</p></div>
-        <p id="assignment-reference-active" class="field-help">Grading uses the full assignment above. A draft is not used until you apply it.</p>
+    <div id="workspace" class="workspace">
+      <div class="assignment-column">
+        <details id="assignment-panel" class="panel assignment-panel" open>
+          <summary class="panel-header"><h2 id="assignment-heading">Assignment</h2><span id="assignment-state" class="panel-meta">Optional</span><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg></summary>
+          <div class="assignment-fields">
+            <div class="field">
+              <label class="visually-hidden" for="assignment-details">Assignment details</label>
+              <textarea id="assignment-details" rows="3" aria-describedby="assignment-char-count assignment-help" placeholder="Paste the prompt, requirements or a transcript…"></textarea>
+              <div class="assignment-caption">
+                <p id="assignment-help" class="field-help">Kept for the next student</p>
+                <p id="assignment-char-count" class="field-help assignment-counter">0 / 200,000 characters</p>
+              </div>
+            </div>
+        <details id="guidance-panel" class="grading-guidance-editor">
+          <summary>Instructor grading guidance <span id="guidance-state" class="optional">Optional</span></summary>
+          <div class="field"><label for="grading-guidance">Guidance sent to all models</label><textarea id="grading-guidance" rows="5" maxlength="12000" aria-describedby="grading-guidance-help" placeholder="Add optional instructions for interpreting your rubric…"></textarea><p id="grading-guidance-help" class="field-help">Add any additional instructions for applying your rubric, or leave this blank. The listed levels and points remain unchanged. Your guidance stays active when collapsed and is kept for the next student.</p></div>
+        </details>
+        <p id="assignment-reference-active" class="field-help" hidden>Grading uses the full assignment above. A draft is not used until you apply it.</p>
         <details id="assignment-reference-panel" class="assignment-reference-panel">
           <summary>Shorter reference for long assignments</summary>
           <p id="assignment-reference-help" class="field-help">Keep the full source above. Generate or write a concise reference, check that its requirements, facts, and qualifications are complete, then apply it. A shorter reference can still exceed a model's context when combined with the submission and rubric.</p>
@@ -94,33 +143,41 @@
           <button id="clear-assignment-cache" class="small-button" type="button">Clear assignment cache</button>
           <p id="assignment-cache-status" class="field-help" role="status" aria-live="polite"></p>
         </details>
-        <details class="grading-guidance-editor">
-          <summary>Instructor grading guidance <span class="optional">optional · editable</span></summary>
-          <div class="field"><label for="grading-guidance">Guidance sent to all models</label><textarea id="grading-guidance" rows="5" maxlength="12000" aria-describedby="grading-guidance-help" placeholder="Add optional instructions for interpreting your rubric…"></textarea><p id="grading-guidance-help" class="field-help">Add any additional instructions for applying your rubric, or leave this blank. The listed levels and points remain unchanged. Your guidance stays active when collapsed and is kept for the next student.</p></div>
+          </div>
         </details>
-      </div>
-    </section>
-    <div id="workspace" class="workspace">
-      <section class="panel rubric-panel" aria-labelledby="rubric-heading">
-        <div class="panel-header"><div><p class="step-label">01 / DEFINE</p><h2 id="rubric-heading">The rubric</h2></div><span id="rubric-total" class="point-pill">— points</span></div>
-        <p class="panel-description">Set the standards. Each criterion gets one of the levels you define.</p>
-        <div class="toolbar"><button id="import-rubric" class="small-button" type="button"><span aria-hidden="true">↥</span> Import rubric</button><button id="export-rubric" class="small-button" type="button"><span aria-hidden="true">↧</span> Export JSON</button><input id="rubric-file" type="file" accept=".json,.txt,.pdf,.docx" hidden></div>
+        <section class="panel rubric-panel" aria-labelledby="rubric-heading">
+          <div class="panel-header"><h2 id="rubric-heading" tabindex="-1">Rubric</h2><span id="rubric-total" class="point-pill">0 points</span></div>
+          <div class="rubric-tools">
+            <button id="import-rubric" class="small-button" type="button"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg> Import rubric</button>
+            <button id="export-rubric" class="small-button" type="button"><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> Export JSON</button>
+            <input id="rubric-file" type="file" accept=".json,.txt,.pdf,.docx" hidden>
+          </div>
+          <p id="rubric-import-status" class="inline-status" role="status"></p>
         <div class="field"><label for="rubric-title">Rubric title</label><input id="rubric-title" type="text" placeholder="Name your rubric"></div>
-        <div class="field"><label for="rubric-instructions">Rubric guidance</label><textarea id="rubric-instructions" rows="4" placeholder="Add scoring rules, grading guidance, or the text of an imported rubric."></textarea><p class="field-help">Document imports fill this field. Define the scored criteria and levels below.</p></div>
-        <div class="section-label"><h3>Scored criteria</h3><span id="criteria-count" class="muted">0 criteria</span></div>
-        <div id="rubric-empty" class="rubric-empty"><h3>Start with your rubric.</h3><p>Choose <strong>Add a criterion</strong> to define what to assess and its scoring levels, or use <strong>Import rubric</strong> to load your rubric JSON. Give your rubric a title before grading.</p></div>
-        <div id="criteria-editor" class="criteria-editor"></div>
-        <button id="add-criterion" class="add-button" type="button"><span aria-hidden="true">＋</span> Add a criterion</button>
-      </section>
-
+          <details id="rubric-guidance" class="rubric-guidance">
+            <summary>Rubric guidance <span id="rubric-guidance-state" class="optional">Optional</span></summary>
+            <div class="field"><label class="visually-hidden" for="rubric-instructions">Rubric guidance</label><textarea id="rubric-instructions" rows="4" placeholder="Add scoring rules or explanations of the levels."></textarea><p class="field-help">Text from imported documents appears here. Add the scored criteria below.</p></div>
+          </details>
+          <div class="section-label"><h3>Scored criteria</h3><span id="criteria-count" class="muted">0 criteria</span></div>
+          <div id="rubric-empty" class="rubric-empty"><svg class="icon" aria-hidden="true"><use href="#i-list"></use></svg><p>Add a criterion with scoring levels, or import a saved rubric JSON file.</p></div>
+          <div id="criteria-editor" class="criteria-editor"></div>
+          <button id="add-criterion" class="add-button" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg> Add a criterion</button>
+        </section>
+      </div>
       <section class="panel submission-panel" aria-labelledby="submission-heading">
-        <div class="panel-header"><div><p class="step-label">02 / READ</p><h2 id="submission-heading">The submission</h2></div><span class="text-only-label">LOCAL INPUT</span></div>
-        <div class="submission-modes" role="group" aria-label="Submission workflow"><button id="mode-document" type="button" class="mode-button" aria-pressed="true">Document review</button><button id="mode-project" type="button" class="mode-button" aria-pressed="false">Code project</button></div>
-        <p id="submission-mode-help" class="panel-description">Paste text or upload a document. Review its text and detected visuals before grading.</p>
+        <div class="panel-header">
+          <h2 id="submission-heading" tabindex="-1">Submission</h2>
+          <button id="clear-submission" class="text-button next-student" type="button" title="Clear the submission and results. Keep your rubric, assignment and guidance.">Next student <svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></button>
+        </div>
+        <div class="submission-modes" role="group" aria-label="Submission workflow" aria-describedby="submission-mode-help">
+          <button id="mode-document" type="button" class="mode-button" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-document"></use></svg> Document review</button>
+          <button id="mode-project" type="button" class="mode-button" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg> Code project</button>
+        </div>
+        <p id="submission-mode-help" class="visually-hidden">Paste text or upload a document. Review its text and detected visuals before grading.</p>
         <div id="document-input">
-        <label id="submission-drop" class="upload-zone" for="submission-file"><span class="upload-icon" aria-hidden="true">↥</span><span><strong>Choose a submission <span>or drop it here</span></strong><small>Text, source code, PDF, Word, or images · up to 15 MB</small></span><input id="submission-file" type="file" accept=".txt,.pdf,.docx,.png,.jpg,.jpeg,.webp,.py,.java,.c,.h,.cpp,.cc,.cxx,.hpp,.cs,.js,.cjs,.mjs,.jsx,.ts,.tsx,.go,.rs,.swift,.kt,.kts,.rb,.php,.sql,.sh,.bash,.ps1,.r,.scala,.html,.css,.json,.yaml,.yml,.xml,.md" class="file-input"></label>
+        <label id="submission-drop" class="upload-zone" for="submission-file"><span class="upload-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg></span><span><strong>Choose a submission <span>or drop it here</span></strong><small>TXT, PDF, DOCX, images or source code · 15 MB max</small></span><input id="submission-file" type="file" accept=".txt,.pdf,.docx,.png,.jpg,.jpeg,.webp,.py,.java,.c,.h,.cpp,.cc,.cxx,.hpp,.cs,.js,.cjs,.mjs,.jsx,.ts,.tsx,.go,.rs,.swift,.kt,.kts,.rb,.php,.sql,.sh,.bash,.ps1,.r,.scala,.html,.css,.json,.yaml,.yml,.xml,.md" class="file-input"></label>
         <details id="vision-panel" class="vision-panel">
-          <summary>Images and diagrams <span class="optional">local · review before grading</span></summary>
+          <summary>Images and diagrams <span class="optional">Review before grading</span></summary>
           <div class="vision-content">
             <p class="field-help">Native PDF text stays in the submission. Embedded screenshots and images are read separately; pages with vector drawings use a page preview. Analyze one visual at a time, check the draft, then add reviewed content to the submission. Manage automatic detection and the vision model in Model workspace.</p>
             <details class="vision-extra-file"><summary>Choose an additional visual file <span class="optional">optional</span></summary><div class="field"><label for="vision-file">Additional image or document</label><input id="vision-file" type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.docx"><p class="field-help">Use only when adding a separate visual or selecting a document manually. PDF and Word submissions normally need just the main upload.</p></div></details>
@@ -149,17 +206,19 @@
         </details>
         </div>
         <div id="project-input" hidden>
-          <label id="project-drop" class="upload-zone" for="project-file"><span class="upload-icon" aria-hidden="true">↥</span><span><strong>Choose a code project <span>or drop it here</span></strong><small>ZIP, TAR, TAR.GZ, or TGZ · up to 15 MB</small></span><input id="project-file" type="file" accept=".zip,.tar,.tar.gz,.tgz" class="file-input"></label>
+          <label id="project-drop" class="upload-zone" for="project-file"><span class="upload-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg></span><span><strong>Choose a code project <span>or drop it here</span></strong><small>ZIP, TAR, TAR.GZ or TGZ · 15 MB max</small></span><input id="project-file" type="file" accept=".zip,.tar,.tar.gz,.tgz" class="file-input"></label>
           <p class="field-help">Imports readable project files locally. Uploading does not execute code or install dependencies. Review included files, then choose model review, instructor tests, or both.</p>
           <p id="project-status" class="inline-status" role="status" aria-live="polite"></p>
           <div id="project-warnings" class="notice" role="status" hidden></div>
           <div id="project-browser" class="project-browser" hidden><p id="project-summary" class="field-help"></p><div class="project-browser-grid"><div><h3>Project files</h3><div id="project-tree" class="project-tree" role="group" aria-label="Included project files"></div></div><div class="project-preview"><h3 id="project-preview-name">File preview</h3><p id="project-preview-language" class="field-help"></p><p id="project-preview-issue" class="code-issue" role="status" hidden></p><pre id="project-preview-text" tabindex="0" aria-labelledby="project-preview-name"></pre></div></div></div>
         </div>
         <div class="submission-meta"><label for="submission-name">Submission name <span class="optional">optional</span></label><input id="submission-name" type="text" placeholder="e.g. Essay — draft 01" maxlength="250"></div>
-        <div class="text-editor-header"><label id="submission-text-label" for="submission-text">Text to grade</label><span class="editor-actions"><button id="clear-submission" class="text-button" type="button" title="Clear this submission and its grade while keeping your rubric, assignment details, and instructor guidance">Next student</button></span></div>
-        <div id="document-code-mode" class="code-review-option"><label class="vision-review-check" for="submission-code"><input id="submission-code" type="checkbox" aria-describedby="submission-code-help"> Review as source code</label><p id="submission-code-help" class="field-help">Model grading reviews code without running it. For static review of several files, paste their contents together with filename labels. Optional Docker tests below run only when you choose Run local tests.</p></div>
-        <textarea id="submission-text" class="submission-text" spellcheck="false" placeholder="Paste your submission here…&#10;&#10;Imported text appears here, ready for you to check and edit before grading."></textarea>
-        <div class="text-editor-footer"><span id="word-count">0 words</span><span id="char-count">0 / 24,000 characters</span></div>
+        <div class="text-editor-header"><label id="submission-text-label" for="submission-text">Text to grade</label>
+          <div id="document-code-mode" class="code-review-option"><label class="vision-review-check" for="submission-code"><input id="submission-code" type="checkbox" aria-describedby="submission-code-help"> Review as source code</label></div>
+        </div>
+        <p id="submission-code-help" class="field-help" hidden>Models read code without running it. Local tests run only when you choose Run local tests.</p>
+        <textarea id="submission-text" class="submission-text" spellcheck="false" placeholder="Paste a response or edit the text from an imported document…"></textarea>
+        <div id="submission-counts" class="text-editor-footer"><span id="word-count">0 words</span><span id="char-count">0 / 24,000 characters</span></div>
         <div id="extraction-warnings" class="notice" role="status" hidden></div>
         <details id="autograde-panel" class="autograde-panel" hidden>
           <summary>Local code checks and tests <span class="optional">optional · instructor-configured</span></summary>
@@ -176,17 +235,31 @@
             <div id="autograde-result" class="autograde-result" hidden><h3 id="autograde-result-title"></h3><p id="autograde-result-detail" class="field-help"></p><h4 id="autograde-stdout-heading">Standard output</h4><pre id="autograde-stdout" tabindex="0" aria-labelledby="autograde-stdout-heading"></pre><h4 id="autograde-stderr-heading">Standard error</h4><pre id="autograde-stderr" tabindex="0" aria-labelledby="autograde-stderr-heading"></pre><p class="field-help">Program output is untrusted text. An exit code of zero only means this test script finished successfully; it does not prove the whole submission is correct.</p></div>
           </div>
         </details>
-        <div class="grading-footer"><p><span aria-hidden="true">✧</span> <span id="grading-model-count">Selected local models. One submission.</span><br><span class="muted">Compare decisions, then confirm your own scores.</span></p><button id="grade-button" class="button button-primary" type="button"><span id="grade-button-label">Grade with selected models</span><span id="grade-button-icon" aria-hidden="true">→</span></button></div>
+        <div class="grading-footer">
+          <p id="grading-model-count" class="field-help">Selected local models</p>
+          <button id="grade-button" class="button button-primary" type="button"><span id="grade-button-label">Grade with selected models</span><span id="grade-button-icon" aria-hidden="true">→</span></button>
+        </div>
         <p id="grading-status" class="inline-status" role="status" aria-live="polite"></p>
       </section>
     </div>
-
-    <section id="results-section" class="results-section" aria-labelledby="results-heading">
-      <div class="results-title"><div><p class="step-label">03 / COMPARE &amp; REVIEW</p><h2 id="results-heading">Model perspectives. Your decision.</h2></div><div id="result-actions" class="toolbar" hidden><button id="export-result-json" class="small-button" type="button">Export JSON <span aria-hidden="true">↧</span></button><button id="export-result-csv" class="small-button" type="button">Export CSV <span aria-hidden="true">↧</span></button></div></div>
-      <div id="results-empty" class="results-empty"><span aria-hidden="true" class="empty-symbol">≋</span><div><h3>A starting point for your review.</h3><p>See all models' scores and disagreements here. Confirm your own scores<br class="desktop-break"> and add review notes. Agreement does not establish fairness or accuracy.</p></div><span class="empty-label">READY WHEN YOU ARE</span></div>
+    <section id="results-section" class="results-section" aria-labelledby="results-heading" hidden>
+      <div class="results-title">
+        <h2 id="results-heading" tabindex="-1">Review scores</h2>
+        <div id="result-actions" class="toolbar" hidden>
+          <button id="export-result-json" class="small-button" type="button"><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> Export JSON</button>
+          <button id="export-result-csv" class="small-button" type="button"><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> Export CSV</button>
+        </div>
+      </div>
       <div id="results-content" hidden></div>
+      <div class="review-end">
+        <a class="text-link" href="#submission-heading">Back to submission</a>
+        <button id="review-next" class="button button-secondary next-student" type="button" title="Clear this submission and its review. Keep the assignment and rubric.">Next student <svg class="icon" aria-hidden="true"><use href="#i-next"></use></svg></button>
+      </div>
     </section>
-    <footer class="site-footer"><span>margin <span class="footer-dot">·</span> Local by design.</span><p>Model probabilities are not verified accuracy. Always review grades before use.</p></footer>
+    <footer class="site-footer">
+      <p><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg> Submissions stay on this device. Export a review before clearing it.</p>
+      <p>Model scores are suggestions. You decide the grade.</p>
+    </footer>
   </main>
 </body>
 </html>

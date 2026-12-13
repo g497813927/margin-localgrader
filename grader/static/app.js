@@ -7,6 +7,7 @@
   const DEFAULT_VISION_MODEL = "openbmb/minicpm-v4.7:1b";
   const MAX_ASSIGNMENT_CHARS = 200000;
   const MAX_REFERENCE_CHARS = 4000;
+  const MAX_CRITERIA = 32;
   state.assignmentReference = { draft: "", applied: null, busy: false, epoch: 0, controller: null };
   let assignmentCacheRequest = 0;
   state.visionSettings = { model: DEFAULT_VISION_MODEL, auto_detect: true, detailed_crops: true };
@@ -15,6 +16,7 @@
   state.lint = { busy: false, epoch: 0, controller: null, result: null };
   state.student = { busy: false, epoch: 0, controller: null, activeKind: null, selected: new Set(), result: null, coverageResult: null };
   state.submissionMode = "document";
+  state.documentImport = null;
   state.project = { excludedJava: new Set(), files: [], filename: "", loading: false, epoch: 0, controller: null };
   const modelLetter = (index) => String.fromCharCode(65 + index);
   const selectedEntries = () => state.models.filter((entry) => entry.enabled);
@@ -44,7 +46,34 @@
     $(id).classList.toggle("error", error);
   }
 
+  function showSettings(active) {
+    for (const panel of ["model-settings", "explanation-settings"]) {
+      $(panel).hidden = panel !== active;
+      $(panel + "-toggle").setAttribute("aria-expanded", String(panel === active));
+    }
+    if (active === "model-settings") startRuntimePolling();
+    else stopRuntimePolling();
+  }
+
+  function updateGuidanceState() {
+    $("guidance-state").textContent = state.gradingGuidance.trim() ? "Active" : "Optional";
+    $("rubric-guidance-state").textContent = state.rubric?.instructions?.trim() ? "Active" : "Optional";
+  }
+
+  function updateReviewTiming() {
+    const enabled = state.explanationSettings?.enabled;
+    $("review-timing").textContent = !enabled ? "Off" : $("explanation-timing").value === "on-request" ? "On request" : "Auto";
+  }
+
+  function setReviewVisible(visible) {
+    $("results-section").hidden = !visible;
+    $("jump-review").hidden = !visible;
+    $("results-content").hidden = !visible;
+    $("result-actions").hidden = !visible || !state.result;
+  }
+
   function invalidate() {
+    if ($("global-status").className === "global-status error") announce("");
     clearAutograde();
     state.revision += 1;
     if (state.result || state.comparison) {
@@ -53,9 +82,7 @@
       state.overrides = {};
       state.explanations = []; state.explanationContext = null; state.explanationElements.clear();
       $("results-content").replaceChildren();
-      $("results-content").hidden = true;
-      $("results-empty").hidden = false;
-      $("result-actions").hidden = true;
+      setReviewVisible(false);
       status("grading-status", "Inputs changed. Grade again to get an up-to-date result.");
     }
     if (state.grading) status("grading-status", "Inputs changed. The pending result will be discarded; grade again when it finishes.");
@@ -73,6 +100,7 @@
     $("submission-code").checked = !!enabled;
     $("submission-text").classList.toggle("source-code", !!enabled);
     $("submission-text").setAttribute("wrap", enabled ? "off" : "soft");
+    $("submission-code-help").hidden = !enabled || state.submissionMode === "project";
     $("autograde-panel").hidden = !enabled;
     if (!enabled) $("autograde-panel").open = false;
     renderAutogradeControls();
@@ -108,8 +136,15 @@
 
   function selectSubmissionMode(mode) {
     if (!["document", "project"].includes(mode) || mode === state.submissionMode) return;
-    state.submissionMode = mode; clearSubmission(); renderSubmissionMode();
-    status("grading-status", "Workflow changed. Previous submission and results cleared; assignment, rubric, and instructor tests are kept.");
+    if (state.busy && !state.documentImport) return;
+    const hasSubmission = $("submission-text").value || $("submission-name").value || state.comparison ||
+      state.documentImport || state.project.loading || state.project.files.length ||
+      state.vision.busy || state.vision.file || state.vision.prepared;
+    if (hasSubmission && !window.confirm("Switch workflows and clear this submission and its results? Your assignment and rubric will stay.")) return;
+    state.submissionMode = mode;
+    renderSubmissionMode();
+    clearSubmission();
+    status("grading-status", hasSubmission ? "Submission cleared. Your assignment, rubric and instructor tests are ready to reuse." : "");
   }
 
   function renderProjectEntrypoints() {
@@ -557,6 +592,9 @@
     $("assignment-reference-count").classList.toggle("over-limit", length > MAX_REFERENCE_CHARS);
     $("assignment-reference-draft").setAttribute("aria-invalid", String(length > MAX_REFERENCE_CHARS));
     $("assignment-reference-model").textContent = `Uses local Ollama · ${state.explanationSettings?.model || "Select an installed explanation model in model settings"}. No downloads or cloud fallback.`;
+    $("assignment-state").textContent = reference.applied !== null ? "Reviewed reference"
+      : state.assignmentDetails.trim() ? "Full text" : state.gradingGuidance.trim() ? "Guidance active" : "Optional";
+    $("assignment-reference-active").hidden = !reference.draft && reference.applied === null;
     $("assignment-reference-active").textContent = reference.applied === null
       ? "Grading uses the full assignment above. A draft is not used until you apply it."
       : `Grading uses your reviewed reference (${Array.from(reference.applied).length.toLocaleString()} characters). The full assignment is retained above.`;
@@ -625,6 +663,7 @@
     const words = text.trim() ? text.trim().split(/\s+/u).length : 0;
     const limits = currentModels().map((settings) => settings.max_input_chars);
     const limit = limits.length ? Math.min(...limits) : 200000;
+    $("submission-counts").hidden = state.submissionMode === "project" && !length;
     $("word-count").textContent = `${words.toLocaleString()} ${words === 1 ? "word" : "words"}`;
     $("char-count").textContent = `${length.toLocaleString()} / ${limit.toLocaleString()} characters${new Set(limits).size > 1 ? " · smallest model limit" : ""}`;
     $("char-count").parentElement.classList.toggle("over-limit", length > limit);
@@ -632,7 +671,11 @@
 
   function setBusy(busy) {
     state.busy = busy;
+    // A submission import can be cancelled explicitly. Shared work such as a
+    // rubric import must finish before the workflow can invalidate its revision.
+    $("mode-document").disabled = $("mode-project").disabled = busy && !state.documentImport;
     for (const id of ["grade-button", "probe-model", "import-rubric", "rubric-file", "submission-file", "project-file", "clear-submission", "forget-workspace"]) $(id).disabled = busy || !state.initialized;
+    $("review-next").disabled = busy;
     $("workspace").setAttribute("aria-busy", String(busy));
     if (state.project.loading) $("grade-button").disabled = true;
     renderVisionControls();
@@ -733,31 +776,56 @@
     }
   }
 
+  function focusRubricAction() {
+    const cards = $("criteria-editor").children;
+    const excess = cards[MAX_CRITERIA];
+    if (excess) {
+      excess.open = true;
+      excess.querySelector(".remove-criterion").focus();
+    } else if ($("add-criterion").disabled) {
+      cards[cards.length - 1]?.querySelector(".criterion-summary").focus();
+    } else {
+      $("add-criterion").focus();
+    }
+  }
+
   function validate() {
     if (!state.rubric) throw new Error("The app is still loading. Please wait a moment.");
-    if (state.submissionMode === "project" && !state.project.files.length) throw new Error("Upload a code project before grading.");
-    validateModelSettings();
+    if (state.submissionMode === "project" && !state.project.files.length) { $("project-file").focus(); throw new Error("Upload a code project before grading."); }
+    try { validateModelSettings(); }
+    catch (error) { $("model-settings-toggle").focus(); throw error; }
     if (!$("submission-text").value.trim()) { $("submission-text").focus(); throw new Error("Add a submission before grading."); }
     if (Array.from($("submission-text").value).length > 200000) { $("submission-text").focus(); throw new Error("Keep the submission within 200,000 characters. Text is never silently cut."); }
-    if (Array.from(state.assignmentDetails).length > MAX_ASSIGNMENT_CHARS) { $("assignment-details").focus(); throw new Error("Keep assignment details, including video transcripts or subtitles, within 200,000 characters. Your text has not been cut."); }
+    if (Array.from(state.assignmentDetails).length > MAX_ASSIGNMENT_CHARS) { $("assignment-panel").open = true; $("assignment-details").focus(); throw new Error("Keep assignment details, including video transcripts or subtitles, within 200,000 characters. Your text has not been cut."); }
     if (state.assignmentReference.applied !== null && (!state.assignmentReference.applied.trim() || Array.from(state.assignmentReference.applied).length > MAX_REFERENCE_CHARS)) throw new Error("Review a shorter assignment reference before grading.");
-    if (Array.from(state.gradingGuidance).length > 12000) { $("grading-guidance").focus(); throw new Error("Keep instructor grading guidance within 12,000 characters."); }
+    if (Array.from(state.gradingGuidance).length > 12000) { $("assignment-panel").open = $("guidance-panel").open = true; $("grading-guidance").focus(); throw new Error("Keep instructor grading guidance within 12,000 characters."); }
     if (!state.rubric.title.trim()) { $("rubric-title").focus(); throw new Error("Give your rubric a title before grading."); }
-    if (!state.rubric.criteria.length || state.rubric.criteria.length > 32) throw new Error("Your rubric must contain between 1 and 32 criteria.");
+    if (!state.rubric.criteria.length || state.rubric.criteria.length > MAX_CRITERIA) {
+      focusRubricAction();
+      throw new Error(`Your rubric must contain between 1 and ${MAX_CRITERIA} criteria.`);
+    }
     const ids = new Set();
-    for (const criterion of state.rubric.criteria) {
+    for (const [index, criterion] of state.rubric.criteria.entries()) {
+      const invalid = (message, selector, row = 0) => {
+        const card = $("criteria-editor").children[index];
+        if (card) {
+          card.open = true;
+          card.querySelectorAll(selector)[row]?.focus();
+        }
+        throw new Error(message);
+      };
       if (ids.has(criterion.id)) throw new Error("Criterion IDs must be unique. Check your imported rubric.");
       ids.add(criterion.id);
-      if (!criterion.name.trim()) throw new Error("Give every criterion a name before grading.");
-      if (!criterion.description.trim()) throw new Error(`Describe what “${criterion.name}” assesses before grading.`);
+      if (!criterion.name.trim()) invalid("Give every criterion a name before grading.", ".criterion-name");
+      if (!criterion.description.trim()) invalid(`Describe what “${criterion.name}” assesses before grading.`, ".criterion-description");
       if (criterion.levels.length < 2 || criterion.levels.length > 12) throw new Error(`Use between 2 and 12 scoring levels for “${criterion.name}”.`);
-      if (!maxFor(criterion)) throw new Error(`Add a level worth more than zero points to “${criterion.name}”.`);
+      if (!maxFor(criterion)) invalid(`Add a level worth more than zero points to “${criterion.name}”.`, ".level-points");
       const levelIds = new Set();
-      for (const level of criterion.levels) {
+      for (const [row, level] of criterion.levels.entries()) {
         if (levelIds.has(level.id)) throw new Error(`Level IDs must be unique within “${criterion.name}”.`);
         levelIds.add(level.id);
-        if (!level.label.trim()) throw new Error(`Give every level in “${criterion.name}” a label.`);
-        if (!Number.isFinite(level.points) || level.points < 0) throw new Error("Point values must be valid non-negative numbers.");
+        if (!level.label.trim()) invalid(`Give every level in “${criterion.name}” a label.`, ".level-label", row);
+        if (!Number.isFinite(level.points) || level.points < 0) invalid("Point values must be valid non-negative numbers.", ".level-points", row);
       }
     }
   }
@@ -768,7 +836,7 @@
     const editor = $("criteria-editor");
     editor.replaceChildren();
     $("rubric-empty").hidden = state.rubric.criteria.length > 0;
-    if (!state.rubric.criteria.some((criterion) => state.expandedCriteria.has(criterion.id)) && state.rubric.criteria[0]) state.expandedCriteria.add(state.rubric.criteria[0].id);
+    updateGuidanceState();
     state.rubric.criteria.forEach((criterion, criterionIndex) => {
       const card = node("details", "criterion-card");
       card.open = state.expandedCriteria.has(criterion.id);
@@ -784,10 +852,13 @@
       title.type = "text";
       title.placeholder = "Criterion name";
       const max = node("span", "criterion-max", `${fmt(maxFor(criterion))} pts max`);
-      const remove = node("button", "icon-button", "×");
+      const remove = node("button", "icon-button remove-criterion", "×");
       remove.type = "button";
       remove.setAttribute("aria-label", `Remove criterion ${criterionIndex + 1}`);
-      remove.addEventListener("click", () => { state.rubric.criteria.splice(criterionIndex, 1); invalidate(); renderRubric(); $("add-criterion").focus(); });
+      remove.addEventListener("click", () => {
+        state.rubric.criteria.splice(criterionIndex, 1);
+        invalidate(); renderRubric(); focusRubricAction();
+      });
       title.addEventListener("input", () => { criterion.name = title.value; summaryName.textContent = criterion.name || "Untitled criterion"; invalidate(); });
       head.append(title, max, remove);
       const description = namedInput("textarea", "criterion-description", criterion.description, `Criterion ${criterionIndex + 1} description`);
@@ -828,7 +899,7 @@
       editor.append(card);
     });
     updateRubricMeta();
-    $("add-criterion").disabled = state.rubric.criteria.length >= 32;
+    $("add-criterion").disabled = state.rubric.criteria.length >= MAX_CRITERIA;
   }
 
   function modelSettings(settings) {
@@ -894,10 +965,17 @@
 
   function updateModelSummary() {
     const count = selectedEntries().length;
+    $("enabled-count").textContent = String(count);
     $("provider-summary").textContent = `${count} enabled · ${state.models.length} configured`;
     $("model-count").textContent = `${state.models.length} / 8 configured`;
     if (!state.grading) $("grade-button-label").textContent = state.submissionMode === "project" ? `Grade project with ${count} ${count === 1 ? "model" : "models"}` : (count === 1 ? "Grade with selected model" : `Grade with ${count} models`);
-    $("grading-model-count").textContent = `${count} selected local ${count === 1 ? "model" : "models"}. One submission.`;
+    if (!count && !state.grading) $("grade-button-label").textContent = "Choose grading models";
+    const names = selectedEntries().map(entry => {
+      const preset = state.catalog.find(item => item.settings.model === entry.settings.model &&
+        item.settings.provider === entry.settings.provider);
+      return entry.settings.display_name || preset?.name || modelName(entry);
+    });
+    $("grading-model-count").textContent = count ? names.join("  ·  ") : "No grading models enabled";
     updateTextMeta();
   }
 
@@ -996,18 +1074,19 @@
   function renderExplanationSettings() {
     const supported = state.appleFmSupported === true;
     $("explanation-timing").disabled = !state.explanationSettings?.enabled;
+    updateReviewTiming();
     if (!supported && state.explanationSettings?.provider === "apple_fm") {
       state.explanationSettings.provider = "auto";
     }
     const provider = state.explanationSettings?.provider ?? "auto";
     const select = $("explanation-provider"); select.replaceChildren();
-    const choices = [["auto", supported ? "Automatic · Apple fm when ready, otherwise local Ollama" : "Automatic · local Ollama"]];
-    if (supported) choices.push(["apple_fm", "Apple Foundation Models · on-device system"]);
+    const choices = [["auto", supported ? "Auto · Apple fm or Ollama" : "Automatic · local Ollama"]];
+    if (supported) choices.push(["apple_fm", "Apple fm · on device"]);
     choices.push(["ollama", "Local Ollama"]);
     for (const [value, label] of choices) { const option = node("option", "", label); option.value = value; select.append(option); }
     select.value = provider;
     $("explanation-provider-help").textContent = supported
-      ? "Automatic checks for an accepted Apple license and a running local fm server before using it. If either is unavailable, it uses your installed Ollama model. A failed or declined explanation stays visible; it does not silently switch providers or change a score."
+      ? "Auto uses Apple Foundation Models when you have accepted the license and the local fm server is ready. If either condition is unmet or the input exceeds the Apple budget, Auto uses local Ollama. A failed or declined explanation stays visible and leaves scores unchanged."
       : "Explanations use the installed local Ollama model on this platform. Apple fm settings imported from a Mac use local Ollama here. No downloads or cloud fallback.";
     $("ollama-explanation-field").hidden = provider === "apple_fm";
     $("apple-fm-fields").hidden = !supported || provider === "ollama";
@@ -1063,7 +1142,7 @@
     } catch (error) { if (epoch === state.pageEpoch) status("runtime-status", error.message, true); }
     finally {
       state.runtimeRequest = false;
-      if (epoch === state.pageEpoch && $("model-settings").open && state.runtimeBudget > 0) { state.runtimeBudget -= 1; state.runtimeTimer = setTimeout(refreshRuntimes, 5000); }
+      if (epoch === state.pageEpoch && !$("model-settings").hidden && state.runtimeBudget > 0) { state.runtimeBudget -= 1; state.runtimeTimer = setTimeout(refreshRuntimes, 5000); }
     }
   }
   function startRuntimePolling() { stopRuntimePolling(); state.runtimeBudget = 60; void refreshRuntimes(); }
@@ -1322,18 +1401,21 @@
       return prepareVision(file);
     }
     if (kind === "submission") clearVision();
+    const importing = kind === "submission" ? new AbortController() : null;
+    state.documentImport = importing;
     announce("");
     setBusy(true);
     const originalRevision = state.revision;
     const pageEpoch = state.pageEpoch;
     const detectVisuals = kind === "submission" && (state.visionSettings.auto_detect ?? true) && /\.(pdf|docx)$/i.test(file.name);
     let detected = [], acceptedRevision = null;
-    status(kind === "submission" ? "grading-status" : "model-status", `Reading ${file.name} locally…`);
+    status(kind === "submission" ? "grading-status" : "rubric-import-status", `Reading ${file.name} locally…`);
     try {
       const form = new FormData();
       form.append("file", file);
       form.append("detect_visuals", String(detectVisuals));
-      const data = await api("/api/extract", { method: "POST", body: form }, 120000);
+      const data = await api("/api/extract", { method: "POST", body: form, signal: importing?.signal }, 120000);
+      if (importing?.signal.aborted || state.pageEpoch !== pageEpoch) return;
       if (state.revision !== originalRevision) throw new Error("Your workspace changed while the document was being read. Import it again when you are ready to replace the text.");
       if (kind === "submission") {
         $("submission-text").value = data.text || "";
@@ -1347,13 +1429,21 @@
         status("grading-status", `${data.submission_type === "code" ? "Source code imported" : "Text extracted"} from ${file.name}${data.pages ? ` · ${data.pages} ${data.pages === 1 ? "page" : "pages"}` : ""}.${detected.length ? ` ${detected.length} visual ${detected.length === 1 ? "item" : "items"} detected for review below.` : ""} Check it before grading.`);
       } else {
         state.rubric.instructions = data.text || "";
+        $("rubric-guidance").open = true;
         invalidate();
         renderRubric();
         announce(`Imported ${file.name} into grading instructions. Define or update the scored criteria below.${data.warnings?.length ? ` ${data.warnings.join(" ")}` : ""}`);
-        status("model-status", "");
       }
-    } catch (error) { if (state.pageEpoch === pageEpoch) { announce(error.message, true); status(kind === "submission" ? "grading-status" : "model-status", ""); } }
-    finally { setBusy(false); }
+    } catch (error) {
+      if (state.pageEpoch === pageEpoch && !importing?.signal.aborted) {
+        announce(error.message, true);
+        if (kind === "submission") status("grading-status", "");
+      }
+    } finally {
+      if (kind === "rubric") status("rubric-import-status", "");
+      state.documentImport = null;
+      setBusy(false);
+    }
     // Reuse the same in-memory File, after text extraction has released its busy
     // state. A changed/cleared submission must never start a stale preview.
     if (detected.length && acceptedRevision === state.revision && pageEpoch === state.pageEpoch && (state.visionSettings.auto_detect ?? true)) {
@@ -1382,6 +1472,9 @@
     const total = state.result.criteria.reduce((sum, criterion) => sum + (adjustedPoints(criterion) ?? 0), 0);
     const confirmed = state.result.criteria.filter((criterion) => state.overrides[criterion.id]?.points !== null && state.overrides[criterion.id]?.points !== undefined).length;
     const complete = confirmed === state.result.criteria.length;
+    $("review-progress").max = state.result.criteria.length;
+    $("review-progress").value = confirmed;
+    $("next-unscored").hidden = complete;
     $("final-total").textContent = complete ? fmt(total) : "—";
     $("final-percent").textContent = complete ? "Instructor-confirmed score" : "Your independent review";
     $("original-total").textContent = complete ? `${fmt(total / state.result.max_points * 100)}% · All ${confirmed} criterion scores confirmed by you.` : `${confirmed} / ${state.result.criteria.length} scores confirmed. Enter your own score for every criterion to complete the grade.`;
@@ -1548,6 +1641,14 @@
     const content = $("results-content");
     content.replaceChildren();
     const entries = state.comparison.results;
+    const successful = entries.filter(entry => entry.ok);
+    const warningSources = new Map();
+    for (const entry of successful) {
+      for (const warning of new Set(entry.result.warnings || [])) {
+        if (!warningSources.has(warning)) warningSources.set(warning, []);
+        warningSources.get(warning).push(entry.label);
+      }
+    }
     const totals = node("div", "comparison-totals");
     for (const entry of entries) {
       const card = node("article", `comparison-total${entry.ok ? "" : " model-failed"}`);
@@ -1566,23 +1667,34 @@
           if (abstained) card.append(node("p", "model-abstention-summary", `The native model abstained on ${abstained} of ${entry.result.criteria.length} criteria. The total includes provisional app suggestions for those criteria.`));
           if (reviewCount) card.append(node("p", "model-review-summary", `${reviewCount} of ${entry.result.criteria.length} criteria are uncertain and recommended for review.`));
         }
-        card.append(node("p", "model-identifier", entry.result.model || entry.result.provider || "Local model"));
-        for (const warning of entry.result.warnings || []) card.append(node("p", "model-warning", warning));
+        const identifier = entry.result.model || entry.result.provider || "Local model";
+        if (!entry.label.endsWith(" · " + identifier)) card.append(node("p", "model-identifier", identifier));
+        for (const warning of new Set(entry.result.warnings || [])) {
+          if (warningSources.get(warning).length === 1) card.append(node("p", "model-warning", warning));
+        }
       } else {
         card.append(node("h3", "", "Model unavailable"));
         card.append(node("p", "", entry.error || "No result returned. Check local model settings."));
       }
       totals.append(card);
     }
-    content.append(totals);
-    for (const warning of state.comparison.warnings || []) content.append(node("p", "notice", warning));
-    $("results-empty").hidden = true; content.hidden = false; $("result-actions").hidden = !state.result;
-    if (!state.result) { content.append(node("p", "notice", "No local model returned a grade. Check the model configurations and try again. No score has been assigned.")); return; }
+    const appendModelTotals = () => {
+      content.append(totals);
+      for (const [warning, sources] of warningSources) {
+        if (sources.length < 2) continue;
+        const note = node("p", "comparison-note shared-model-warning", warning);
+        note.append(node("span", "warning-sources", "Reported by " + sources.join(", ")));
+        content.append(note);
+      }
+      for (const warning of state.comparison.warnings || []) content.append(node("p", "notice", warning));
+    };
+    setReviewVisible(true);
+    if (!state.result) {
+      appendModelTotals();
+      content.append(node("p", "notice", "No local model returned a grade. Check the model configurations and try again. No score has been assigned."));
+      return;
+    }
     const result = state.result;
-    const context = node("details", "grading-guidance-context");
-    context.append(node("summary", "", "Instructor grading guidance used"), node("p", "criterion-guidance", (result.grading_guidance ?? state.gradingGuidance) || "No additional instructor grading guidance was provided."));
-    content.append(context);
-    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "The selected local explanation provider reviews abstentions, disagreements, or unanimous below-full-credit ratings when at least two selected models return usable results. It may identify an advisory best-fit rubric level; no model or instructor scores change."));
     const overview = node("div", "result-overview");
     const score = node("div", "result-score");
     const total = node("strong", "", "—"); total.id = "final-total"; score.append(total, node("span", "", `/ ${fmt(result.max_points)}`));
@@ -1590,16 +1702,40 @@
     const heading = node("h3", "", ""); heading.id = "final-percent";
     const explanation = node("p", "", ""); explanation.id = "original-total"; summary.append(heading, explanation);
     overview.append(score, summary); content.append(overview);
+    const progress = node("progress", "review-progress");
+    progress.id = "review-progress";
+    progress.setAttribute("aria-label", "Confirmed criteria");
+    summary.append(progress);
+    const next = node("button", "small-button", "Next unscored");
+    next.id = "next-unscored"; next.type = "button";
+    const pendingScores = [];
+    next.addEventListener("click", () => {
+      const pending = pendingScores.find(({ id }) => state.overrides[id]?.points == null);
+      if (pending) {
+        pending.heading.focus({ preventScroll: true });
+        pending.heading.scrollIntoView({ block: "start" });
+      }
+    });
+    overview.append(next);
+    appendModelTotals();
+    const context = node("details", "grading-guidance-context");
+    context.append(node("summary", "", "Instructor grading guidance used"), node("p", "criterion-guidance", (result.grading_guidance ?? state.gradingGuidance) || "No additional instructor grading guidance was provided."));
+    content.append(context);
+    if (state.explanationSettings?.enabled) content.append(node("p", "comparison-note", "Local explanations can suggest a rubric level. They leave model and instructor scores unchanged."));
     const comparable = (state.comparison.comparison || []).filter((item) => typeof item.disagrees === "boolean");
     const differences = comparable.filter((item) => item.disagrees).length;
     const comparesAppSuggestions = comparable.some((item) => entries.some((entry) => entry.ok && entry.result.criteria.some((row) => row.id === item.id && appSuggestedAfterAbstention(row))));
     const comparisonText = comparable.length ? `${comparesAppSuggestions ? "Suggested rubric levels" : "Rubric levels"} differ on ${differences} of ${comparable.length} comparable ${comparable.length === 1 ? "criterion" : "criteria"}. ${comparesAppSuggestions ? "Provisional app suggestions after abstention are included. " : ""}Withheld scores and failed models are excluded; agreement does not establish fairness or accuracy.` : "No criterion has a suggested score from at least two models. Review the top preferences and probabilities below; uncertainty is not a zero grade.";
-    const availableModels = entries.filter((entry) => entry.ok).length;
+    const availableModels = successful.length;
     content.append(node("p", "comparison-note", `${availableModels < entries.length ? `${availableModels} of ${entries.length} models returned predictions. This comparison is incomplete. ` : ""}${comparisonText}`));
     const list = node("div", "result-list comparison-list");
     for (const criterion of result.criteria) {
       const card = node("article", "result-card");
-      const head = node("div", "result-card-head"); head.append(node("h3", "", criterion.name));
+      const head = node("div", "result-card-head");
+      const criterionTitle = node("h3", "", criterion.name);
+      criterionTitle.tabIndex = -1;
+      pendingScores.push({ id: criterion.id, heading: criterionTitle });
+      head.append(criterionTitle);
       const comparison = (state.comparison.comparison || []).find((item) => item.id === criterion.id);
       const assignedCount = entries.filter((entry) => entry.ok && entry.result.criteria.some((row) => row.id === criterion.id && row.points != null)).length;
       const modelScope = assignedCount === entries.length ? `All ${assignedCount} models` : `${assignedCount} available models`;
@@ -1624,6 +1760,7 @@
         const value = override.value === "" ? null : Number(override.value);
         if (value !== null && (!Number.isFinite(value) || value < 0 || value > criterion.max_points)) { override.setCustomValidity(`Enter a score between 0 and ${criterion.max_points}.`); overrideMessage.textContent = `Use a score from 0 to ${fmt(criterion.max_points)}.`; state.overrides[criterion.id].points = null; }
         else { override.setCustomValidity(""); state.overrides[criterion.id].points = value; overrideMessage.textContent = value === null ? "Enter your own score after reviewing the model suggestions." : `Confirmed by you: ${fmt(value)} / ${fmt(criterion.max_points)}. All model suggestions remain unchanged.`; }
+        card.classList.toggle("confirmed", state.overrides[criterion.id].points !== null);
         refreshTotal();
       });
       note.addEventListener("input", () => { state.overrides[criterion.id].note = note.value; });
@@ -1711,6 +1848,7 @@
       if (state.explanationContext && !onRequest) void explainComparison(state.explanationContext);
       const completed = result.results.filter((entry) => entry.ok).length;
       status("grading-status", `${completed} / ${models.length} models returned predictions in ${Math.max(1, Math.round((Date.now() - start) / 1000))}s. ${completed === models.length ? "Compare the results below; uncertain scores require review." : "Review the predictions and local model errors below."}`, completed === 0);
+      $("results-heading").focus({ preventScroll: true });
       $("results-section").scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
     } catch (error) { if (revision === state.revision) status("grading-status", error.message, true); }
     finally {
@@ -1720,6 +1858,7 @@
   }
 
   function clearSubmission() {
+    state.documentImport?.abort();
     clearProject();
     clearVision();
     setCodeMode(false);
@@ -1728,7 +1867,7 @@
     $("submission-name").value = "";
     $("submission-file").value = "";
     showWarnings("extraction-warnings", []);
-    invalidate(); updateTextMeta(); status("grading-status", "Ready for the next student. Previous text, filename, and grade cleared; your rubric, assignment details, and instructor guidance are kept.");
+    invalidate(); updateTextMeta(); status("grading-status", "Ready for the next student. Your rubric, assignment and guidance are unchanged.");
     announce("");
     (state.submissionMode === "project" ? $("project-file") : $("submission-text")).focus();
   }
@@ -1843,9 +1982,9 @@
       }
       renderAssignmentReference();
     });
-    $("grading-guidance").addEventListener("input", (event) => { state.gradingGuidance = event.target.value; invalidate(); });
+    $("grading-guidance").addEventListener("input", (event) => { state.gradingGuidance = event.target.value; updateGuidanceState(); renderAssignmentReference(); invalidate(); });
     $("rubric-title").addEventListener("input", (event) => { state.rubric.title = event.target.value; invalidate(); });
-    $("rubric-instructions").addEventListener("input", (event) => { state.rubric.instructions = event.target.value; invalidate(); });
+    $("rubric-instructions").addEventListener("input", (event) => { state.rubric.instructions = event.target.value; updateGuidanceState(); invalidate(); });
     $("submission-code").addEventListener("change", () => { setCodeMode($("submission-code").checked); invalidate(); });
     $("submission-text").addEventListener("input", () => { clearStudentTests(); invalidate(); updateTextMeta(); });
     $("submission-name").addEventListener("input", invalidate);
@@ -1857,7 +1996,19 @@
     $("import-workspace").addEventListener("click", () => $("workspace-file").click());
     $("workspace-file").addEventListener("change", () => { const file = $("workspace-file").files[0]; $("workspace-file").value = ""; if (file) void workspaceAction("import", file); });
     $("export-workspace").addEventListener("click", () => { try { download("margin-model-workspace.json", JSON.stringify(workspaceSnapshot(), null, 2), "application/json"); status("workspace-status", "Exported model, explanation, and vision settings only."); } catch (error) { status("workspace-status", error.message, true); } });
-    $("model-settings").addEventListener("toggle", () => { if ($("model-settings").open) startRuntimePolling(); else stopRuntimePolling(); });
+    for (const panel of ["model-settings", "explanation-settings"]) {
+      const toggle = $(panel + "-toggle");
+      const close = () => { showSettings(null); toggle.focus(); };
+      toggle.addEventListener("click", () => showSettings($(panel).hidden ? panel : null));
+      $("close-" + panel).addEventListener("click", close);
+      $("done-" + panel).addEventListener("click", close);
+      const dismiss = (event) => {
+        if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !$(panel).hidden) close();
+      };
+      toggle.addEventListener("keydown", dismiss);
+      $(panel).addEventListener("keydown", dismiss);
+    }
+    $("explanation-timing").addEventListener("change", updateReviewTiming);
     $("refresh-runtimes").addEventListener("click", startRuntimePolling);
     $("probe-model").addEventListener("click", async () => {
       if (state.busy) return;
@@ -1884,16 +2035,18 @@
       if (!file) return;
       if (file.size > 15 * 1024 * 1024) { announce("This rubric exceeds the 15 MB import limit.", true); return; }
       if (/\.json$/i.test(file.name)) {
-        const revision = state.revision;
+        const revision = state.revision, pageEpoch = state.pageEpoch;
         setBusy(true);
+        status("rubric-import-status", `Reading ${file.name} locally…`);
         try {
           const imported = JSON.parse(await file.text());
-          if (revision !== state.revision) return;
-          state.rubric = normalizeRubric(imported.rubric || imported); invalidate(); renderRubric(); announce(`Imported rubric from ${file.name}.`);
+          if (pageEpoch !== state.pageEpoch) return;
+          if (revision !== state.revision) throw new Error("The workspace changed during import. Your edits were kept. Import the rubric again when ready.");
+          state.rubric = normalizeRubric(imported.rubric || imported); state.expandedCriteria.clear(); invalidate(); renderRubric(); announce(`Imported rubric from ${file.name}.`);
           status("grading-status", "");
         }
-        catch (error) { if (revision === state.revision) announce(error instanceof SyntaxError ? "This file is not valid JSON. Choose a rubric JSON file or import a text document." : error.message, true); }
-        finally { setBusy(false); }
+        catch (error) { if (pageEpoch === state.pageEpoch) announce(error instanceof SyntaxError ? "This file is not valid JSON. Choose a rubric JSON file or import a text document." : error.message, true); }
+        finally { status("rubric-import-status", ""); setBusy(false); }
       } else await extractFile(file, "rubric");
     });
     $("export-rubric").addEventListener("click", () => { if (state.rubric) download(`${safeFilename(state.rubric.title)}-rubric.json`, JSON.stringify(state.rubric, null, 2), "application/json"); });
@@ -1916,7 +2069,14 @@
       $("autograde-tests").value = ""; $("autograde-filename").value = selectedAutogradeRuntime()?.source_filename || ""; $("autograde-timeout").value = "15"; renderAutogradeControls();
       $("rubric-file").value = ""; status("model-status", ""); announce("Workspace cleared. Your rubric, assignment details, and instructor guidance are blank, and default model settings are restored in this page. Any explicitly saved configuration is unchanged.");
     });
-    $("grade-button").addEventListener("click", grade);
+    $("grade-button").addEventListener("click", () => {
+      if (state.initialized && !selectedEntries().length) {
+        showSettings("model-settings");
+        $("model-search").focus();
+        return;
+      }
+      return grade();
+    });
     $("export-result-json").addEventListener("click", () => { try { const result = exportResult(); download(`${safeFilename(result.submission_name)}-grade.json`, JSON.stringify(result, null, 2), "application/json"); } catch (error) { announce(error.message, true); } });
     $("export-result-csv").addEventListener("click", () => {
       try {
@@ -1925,24 +2085,25 @@
         download(`${safeFilename(result.submission_name)}-grade.csv`, "\uFEFF" + rows.map((row) => row.map(csvCell).join(",")).join("\r\n"), "text/csv;charset=utf-8");
       } catch (error) { announce(error.message, true); }
     });
-    document.querySelector('a[href="#model-settings"]').addEventListener("click", () => { $("model-settings").open = true; });
+    $("review-next").addEventListener("click", clearSubmission);
     // Do not let the browser restore potentially sensitive submission text from a prior history entry.
     window.addEventListener("pagehide", () => {
       state.revision += 1;
       state.pageEpoch += 1;
+      status("rubric-import-status", "");
       state.assignmentDetails = ""; $("assignment-details").value = ""; clearAssignmentReference();
       clearProject();
       clearVision();
-      stopRuntimePolling();
+      showSettings(null);
       for (const controller of activeRequests) controller.abort();
       $("submission-text").value = ""; $("submission-name").value = ""; $("submission-file").value = "";
       setCodeMode(false);
       $("autograde-tests").value = ""; $("autograde-filename").value = "";
       state.result = null; state.comparison = null; state.overrides = {}; state.explanations = []; state.explanationContext = null; state.explanationElements.clear();
-      $("results-content").replaceChildren(); $("results-content").hidden = true; $("result-actions").hidden = true; $("results-empty").hidden = false;
+      $("results-content").replaceChildren(); setReviewVisible(false);
       showWarnings("extraction-warnings", []); announce(""); status("grading-status", ""); status("model-status", ""); status("workspace-status", ""); status("runtime-status", "");
     });
-    window.addEventListener("pageshow", (event) => { if (event.persisted) { $("results-empty").hidden = false; $("results-content").hidden = true; $("result-actions").hidden = true; updateTextMeta(); updateAssignmentMeta(); status("grading-status", ""); } });
+    window.addEventListener("pageshow", (event) => { if (event.persisted) { setReviewVisible(false); updateTextMeta(); updateAssignmentMeta(); status("grading-status", ""); } });
   }
 
   async function init() {
