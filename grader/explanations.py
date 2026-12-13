@@ -20,8 +20,9 @@ import httpx
 from pydantic import Field, ValidationError
 
 from . import apple_fm
+from . import assignment_cache
 from .quote_evidence import constrain_evidence
-from .reference_passages import reference_blocks, selected_passages
+from .reference_passages import selected_passages
 from .schemas import ExplanationDecision, ExplanationRequest, StrictModel, model_identity
 
 OLLAMA_ENDPOINT = "http://127.0.0.1:11435"
@@ -316,9 +317,9 @@ def _with_reference_passages(request, criterion, messages, output_schema):
     """Let the local model locate source material without judging the submission."""
     if request.submission_type != "text" or len(request.assignment_details) < MIN_REFERENCE_LOOKUP_CHARS:
         return messages
-    blocks = reference_blocks(request.assignment_details)
-    numbered = [f"{i} {block}" for i, block in enumerate(blocks, 1)]
-    source_json = json.dumps(numbered, ensure_ascii=False)
+    material = assignment_cache.for_assignment(request.assignment_details, request.rubric,
+                                               request.grading_guidance, request.submission_type)
+    blocks, source_json = material.source_index()
     schema = {"type": "object", "additionalProperties": False, "required": ["passage_ids"],
               "properties": {"passage_ids": {"type": "array", "maxItems": 3,
                              "items": {"type": "integer", "minimum": 1, "maximum": len(blocks)}}}}

@@ -45,7 +45,7 @@ class RuntimeSpec:
 
 SPECS = MappingProxyType({
     "clef": RuntimeSpec("run_clef.py", (1235,)),
-    "startlux": RuntimeSpec("run_startlux.py", (1236, 1237)),
+    "startlux": RuntimeSpec("run_startlux.py", (1236, 1237), ("--auto-prefix-cache",)),
     "d3": RuntimeSpec("run_d3.py", (1238,), ("--device", D3_DEVICE)),
     "vega": RuntimeSpec("run_vega.py", (1239,)),
     "ollama": RuntimeSpec("run_ollama.py", (11435,)),
@@ -131,7 +131,7 @@ def _probe(runtime_id):
         return "absent"
     if "unknown" in states:
         return "unknown"
-    if "absent" in states:
+    if "absent" in states and not (runtime_id == "startlux" and states[0] == "occupied"):
         return "occupied"
     try:
         with httpx.Client(trust_env=False, follow_redirects=False,
@@ -141,9 +141,12 @@ def _probe(runtime_id):
                          and _sole_model(_metadata(client, 1235, "/v1/models"), "clef-flash"))
             elif runtime_id == "startlux":
                 health = _metadata(client, 1236, "/health")
-                valid = (health.get("status") == "ok" and health.get("model") == "startlux-decision-4b-q8"
-                         and _metadata(client, 1237, "/health").get("status") == "ok"
-                         and _sole_model(_metadata(client, 1237, "/v1/models"), "startlux-decision-4b-q8"))
+                valid = health.get("status") == "ok" and health.get("model") == "startlux-decision-4b-q8"
+                if health.get("prefix_cache") == "startlux-prefix-v1":
+                    valid = valid and health.get("revision") == "c08b2c12095f8e743a2d90e02963485d65b379a5"
+                else:
+                    valid = (valid and states[1] == "occupied" and _metadata(client, 1237, "/health").get("status") == "ok"
+                             and _sole_model(_metadata(client, 1237, "/v1/models"), "startlux-decision-4b-q8"))
             elif runtime_id == "d3":
                 health = _metadata(client, 1238, "/health")
                 valid = (health.get("ok") is True and health.get("model") == "d3-mini"

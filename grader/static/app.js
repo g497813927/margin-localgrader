@@ -8,6 +8,7 @@
   const MAX_ASSIGNMENT_CHARS = 200000;
   const MAX_REFERENCE_CHARS = 4000;
   state.assignmentReference = { draft: "", applied: null, busy: false, epoch: 0, controller: null };
+  let assignmentCacheRequest = 0;
   state.visionSettings = { model: DEFAULT_VISION_MODEL, auto_detect: true, detailed_crops: true };
   state.vision = { file: null, prepared: null, analysis: null, detected: [], nativeImported: false, busy: false, epoch: 0, controller: null, added: false };
   state.autograde = { runtimes: [], available: false, loaded: false, loading: false, busy: false, epoch: 0, controller: null, result: null };
@@ -667,6 +668,43 @@
   }
 
   function jsonRequest(data) { return { method: "POST", headers: { "Content-Type": "application/json", "X-Margin-Scoring-Version": "4" }, body: JSON.stringify(data) }; }
+
+  async function updateAssignmentCache(clear = false) {
+    const button = $("clear-assignment-cache");
+    if (button.disabled || !clear && !$("assignment-cache-panel").open) return;
+    const request = ++assignmentCacheRequest;
+    const pageEpoch = state.pageEpoch;
+    if (clear) button.disabled = true;
+    status("assignment-cache-status", clear ? "Clearing assignment cache…" : "Checking assignment cache…");
+    try {
+      const data = clear
+        ? await api("/api/assignment-cache/clear", jsonRequest({}), 15000)
+        : await api("/api/assignment-cache", {}, 15000);
+      if (request !== assignmentCacheRequest || pageEpoch !== state.pageEpoch) return;
+      if (typeof data?.populated !== "boolean") throw new Error("The local server returned an unreadable cache status.");
+      if (clear && data.populated) throw new Error("The local server still reports a populated cache.");
+      let message = data.populated ? "Assignment context is cached." : "The assignment cache is empty.";
+      if (clear) message = "Assignment cache cleared.";
+      if (Object.hasOwn(data, "startlux_populated")) {
+        const prepared = data.prepared_populated ? "Prepared assignment context is cached." : "The prepared assignment cache is empty.";
+        if (data.startlux_populated === null) {
+          status("assignment-cache-status", prepared + " StartLux prefix status is unavailable.", true);
+          return;
+        }
+        if (typeof data.startlux_populated !== "boolean") throw new Error("The local server returned an unreadable StartLux status.");
+        message = clear ? "Prepared assignment context and the StartLux prefix were cleared." :
+          prepared + (data.startlux_populated ? " StartLux has an instructor prefix in memory." : " The StartLux prefix cache is empty.");
+      }
+      status("assignment-cache-status", message);
+    } catch (error) {
+      if (request === assignmentCacheRequest && pageEpoch === state.pageEpoch) {
+        const action = clear ? "Could not confirm the cache was cleared." : "Could not check the assignment cache.";
+        status("assignment-cache-status", `${action} ${error.message}`, true);
+      }
+    } finally {
+      if (clear) button.disabled = false;
+    }
+  }
 
   function normalizeRubric(value) {
     if (!value || typeof value !== "object" || !Array.isArray(value.criteria)) throw new Error("This JSON file is not a rubric. It must contain a title, instructions, and a criteria array.");
@@ -1675,7 +1713,10 @@
       status("grading-status", `${completed} / ${models.length} models returned predictions in ${Math.max(1, Math.round((Date.now() - start) / 1000))}s. ${completed === models.length ? "Compare the results below; uncertain scores require review." : "Review the predictions and local model errors below."}`, completed === 0);
       $("results-section").scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
     } catch (error) { if (revision === state.revision) status("grading-status", error.message, true); }
-    finally { clearInterval(timer); state.grading = false; $("grading-status").classList.remove("busy-text"); updateModelSummary(); $("grade-button-icon").classList.remove("spinner"); $("grade-button-icon").textContent = "→"; setBusy(false); }
+    finally {
+      clearInterval(timer); state.grading = false; $("grading-status").classList.remove("busy-text"); updateModelSummary(); $("grade-button-icon").classList.remove("spinner"); $("grade-button-icon").textContent = "→"; setBusy(false);
+      if (pageEpoch === state.pageEpoch) void updateAssignmentCache();
+    }
   }
 
   function clearSubmission() {
@@ -1788,6 +1829,8 @@
     $("check-apple-fm").addEventListener("click", checkAppleFm);
     $("assignment-details").addEventListener("input", (event) => { state.assignmentDetails = event.target.value; clearAssignmentReference(); updateAssignmentMeta(); invalidate(); });
     $("prepare-assignment-reference").addEventListener("click", prepareAssignmentReference);
+    $("assignment-cache-panel").addEventListener("toggle", () => updateAssignmentCache());
+    $("clear-assignment-cache").addEventListener("click", () => updateAssignmentCache(true));
     $("cancel-assignment-reference").addEventListener("click", () => { cancelAssignmentReference(); status("assignment-reference-status", "Stopped waiting for preparation. A running local section may finish; the original assignment, draft, and scores are unchanged."); });
     $("apply-assignment-reference").addEventListener("click", applyAssignmentReference);
     $("restore-assignment-source").addEventListener("click", restoreAssignmentSource);

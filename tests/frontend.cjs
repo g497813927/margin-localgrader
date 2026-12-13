@@ -40,6 +40,46 @@ function configEntry(test,index,settings) { return {id:`m${index}`,enabled:true,
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
 (async () => {
+  // Clearing the shared server cache is independent of form inputs and scores.
+  {
+    const {test,get,result,pending,requests}=setup(); test.bindEvents();
+    test.state.result=result; test.state.overrides={c:{points:7,note:'Synthetic review note'}};
+    test.state.assignmentDetails='Synthetic assignment'; get('assignment-details').value=test.state.assignmentDetails;
+    get('submission-text').value='Synthetic submission'; get('grading-guidance').value='Synthetic policy';
+    const prior=JSON.stringify([test.state.rubric,test.state.result,test.state.overrides,test.state.revision]);
+    get('assignment-cache-panel').open=true;
+    const reading=get('assignment-cache-panel').listeners.get('toggle')(), read=pending();
+    assert.equal(read.url,'/api/assignment-cache'); assert.equal(read.options.body,undefined);
+    const clear=get('clear-assignment-cache'), clearing=clear.click();
+    assert.equal(clear.disabled,true); assert.equal(pending().url,'/api/assignment-cache/clear');
+    assert.deepEqual(JSON.parse(pending().options.body),{}); assert.equal(pending().options.method,'POST');
+    await clear.click(); assert.equal(requests.length,2);
+    respond(pending(),{populated:false}); await clearing; assert.equal(clear.disabled,false);
+    respond(read,{populated:true}); await reading;
+    assert.match(get('assignment-cache-status').textContent,/cache cleared/i,'An old GET must not overwrite a successful clear');
+    for (const [data,ok] of [[{error:'Server unavailable'},false],[{populated:true},true],[{},true]]) {
+      const trying=clear.click(); respond(pending(),data,ok); await trying;
+      assert.match(get('assignment-cache-status').textContent,/Could not confirm/); assert.equal(clear.disabled,false);
+    }
+    assert.equal(get('assignment-details').value,'Synthetic assignment'); assert.equal(get('submission-text').value,'Synthetic submission');
+    assert.equal(get('grading-guidance').value,'Synthetic policy'); assert.equal(test.state.assignmentDetails,'Synthetic assignment');
+    assert.equal(JSON.stringify([test.state.rubric,test.state.result,test.state.overrides,test.state.revision]),prior);
+    test.clearSubmission();
+    assert.equal(requests.length,5,'Moving to the next student does not clear shared assignment context');
+  }
+  {
+    const {test,get,pending}=setup(); test.bindEvents();
+    const panel=get('assignment-cache-panel'); panel.open=true;
+    const show=panel.listeners.get('toggle')();
+    respond(pending(),{populated:true,prepared_populated:false,startlux_populated:true}); await show;
+    assert.match(get('assignment-cache-status').textContent,/StartLux has an instructor prefix/);
+    const unknown=panel.listeners.get('toggle')();
+    respond(pending(),{populated:true,prepared_populated:true,startlux_populated:null}); await unknown;
+    assert.match(get('assignment-cache-status').textContent,/prefix status is unavailable/);
+    const clearing=get('clear-assignment-cache').click();
+    respond(pending(),{populated:false,prepared_populated:false,startlux_populated:false}); await clearing;
+    assert.match(get('assignment-cache-status').textContent,/StartLux prefix were cleared/);
+  }
   // An instructor can request an individual advisory review after inspecting its scores.
   {
     const {test,get,result,pending,requests}=setup(); test.bindEvents(); test.state.explanationSettings.enabled=true;

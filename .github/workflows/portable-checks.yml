@@ -52,6 +52,10 @@ jobs:
           tests/test_assignment_reference_api.py
           tests/test_clef_launcher.py
           tests/test_startlux.py
+          tests/test_assignment_cache.py
+          tests/test_assignment_plan_cache.py
+          tests/test_startlux_cache_control.py
+          tests/test_startlux_prefix.py
           tests/test_apple_fm.py
           tests/test_explanations.py
           tests/test_quote_evidence.py

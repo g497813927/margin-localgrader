@@ -88,6 +88,12 @@
           <div class="field"><label for="assignment-reference-draft">Reference draft <span class="optional">review before applying</span></label><textarea id="assignment-reference-draft" rows="7" aria-describedby="assignment-reference-help assignment-reference-count" placeholder="Review the local model's draft or write your own concise assignment reference…"></textarea><p id="assignment-reference-count" class="field-help assignment-counter">0 / 4,000 characters</p></div>
           <div class="assignment-reference-actions"><button id="apply-assignment-reference" class="small-button" type="button">Use reviewed reference</button><button id="restore-assignment-source" class="small-button" type="button">Use full assignment</button></div>
         </details>
+        <details id="assignment-cache-panel" class="assignment-reference-panel">
+          <summary>Assignment cache</summary>
+          <p class="field-help">The local server keeps prepared assignment context in memory. When the bundled StartLux prefix cache is enabled, it also reuses the model’s state for the instructor’s text. Clear both caches across local tabs with this button.</p>
+          <button id="clear-assignment-cache" class="small-button" type="button">Clear assignment cache</button>
+          <p id="assignment-cache-status" class="field-help" role="status" aria-live="polite"></p>
+        </details>
         <details class="grading-guidance-editor">
           <summary>Instructor grading guidance <span class="optional">optional · editable</span></summary>
           <div class="field"><label for="grading-guidance">Guidance sent to all models</label><textarea id="grading-guidance" rows="5" maxlength="12000" aria-describedby="grading-guidance-help" placeholder="Add optional instructions for interpreting your rubric…"></textarea><p id="grading-guidance-help" class="field-help">Add any additional instructions for applying your rubric, or leave this blank. The listed levels and points remain unchanged. Your guidance stays active when collapsed and is kept for the next student.</p></div>

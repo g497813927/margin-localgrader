@@ -377,6 +377,18 @@ def test_partial_startlux_ports_do_not_pass_preflight(monkeypatch):
     assert runtime._probe("startlux") == "occupied"
 
 
+@pytest.mark.parametrize(("revision", "expected"), [
+    ("c08b2c12095f8e743a2d90e02963485d65b379a5", "ready"), ("other", "occupied"),
+])
+def test_native_startlux_uses_only_verified_wrapper_on_single_port(monkeypatch, revision, expected):
+    response = {"status": "ok", "model": "startlux-decision-4b-q8",
+                "prefix_cache": "startlux-prefix-v1", "revision": revision}
+    requests = mock_health(monkeypatch, lambda _request: httpx.Response(200, json=response))
+    monkeypatch.setattr(runtime, "_port_state", lambda port: "occupied" if port == 1236 else "absent")
+    assert runtime._probe("startlux") == expected
+    assert requests == [(1236, "/health")]
+
+
 @pytest.mark.parametrize("number,expected", [(errno.ECONNREFUSED, "absent"), (errno.EACCES, "unknown"), (errno.ETIMEDOUT, "unknown")])
 def test_only_confirmed_refusal_means_free_port(number, expected, monkeypatch):
     def fail(address, timeout):

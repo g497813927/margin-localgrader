@@ -230,13 +230,18 @@ def _systemone_error(status: int, raw: bytes) -> None:
 
 def _systemone_predict(settings: dict, state: str, questions: dict) -> dict:
     import httpx
+    from . import assignment_cache, startlux_cache
 
     endpoint = validate_local_endpoint(settings.get("endpoint") or DEFAULT_ENDPOINT)
     model = settings.get("model") or "Cloudflare/clef-flash"
     body = {"model": model, "state": state, "questions": questions}
+    options = {}
+    if (endpoint == startlux_cache.DECISION_ENDPOINT and model in startlux_cache.ALIASES
+            and settings.get("_startlux_prefix_headers") and assignment_cache.request_is_current()):
+        options["headers"] = settings["_startlux_prefix_headers"]
     try:
         with httpx.Client(trust_env=False, follow_redirects=False, timeout=180.0) as client:
-            with client.stream("POST", endpoint, json=body) as response:
+            with client.stream("POST", endpoint, json=body, **options) as response:
                 if 300 <= response.status_code < 400:
                     raise LocalRuntimeError("The local model endpoint returned a redirect. Redirects are disabled to keep submissions local.")
                 raw = bytearray()

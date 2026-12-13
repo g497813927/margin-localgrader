@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run the pinned StartLux GGUF locally with its official decision readout.
 
-This launcher never downloads anything. It verifies the weights and reviewed
-runtime, starts llama.cpp on 127.0.0.1:1237, and serves /v1/systemone on :1236.
-The official renderer, option ordering, per-type temperatures, and answer
-mapping are retained. No submitted text is logged or written to a prompt cache.
+The launcher verifies the installed weights and reviewed runtime and serves
+/v1/systemone on loopback. The standard mode uses a local llama.cpp server.
+The optional native mode keeps an instructor-only prefix snapshot in RAM and
+runs each student's continuation in an isolated local worker. Both modes use
+the publisher's renderer, option ordering, temperatures, and answer mapping.
 """
 from __future__ import annotations
 
@@ -18,15 +19,21 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+from scripts import startlux_native
 REVISION = "c08b2c12095f8e743a2d90e02963485d65b379a5"
 MODEL_NAME = "startlux-decision-4b-q8"
+PREFIX_PROTOCOL = "startlux-prefix-v1"
 MODEL_ALIASES = frozenset({MODEL_NAME,
     "startlux-models/StartLux-Decision-v1-4B-Q8_0-GGUF", "StartLux-Decision-v1-4B-Q8_0"})
 FILENAME = "StartLux-Decision-4B-Q8_0.gguf"
@@ -188,7 +195,7 @@ class LocalCompletion:
         raise SafeRuntimeError("The local runtime omitted required option probabilities. No grade was assigned.")
 
 
-def make_engine(directory, backend_port, context_size):
+def make_engine(directory, backend_port, context_size, native_library=None):
     """Load only the verified publisher code; no Torch model or CUDA graphs."""
     import torch
     from transformers import AutoTokenizer
@@ -213,13 +220,25 @@ def make_engine(directory, backend_port, context_size):
                 raise SafeRuntimeError("The local tokenizer does not match the verified decision configuration.")
             self.temperature = {key: float(value) for key, value in config["temperature_by_type"].items()}
             self.max_length, self.graphs = context_size - 1, {}
-            self.completion = LocalCompletion(backend_port, self.letters,
-                int(metadata.get("text_config", metadata)["vocab_size"]), context_size)
+            self.native = native_library is not None
+            self.cache_allowed = False
+            if self.native:
+                self.completion = startlux_native.NativeCompletion(native_library, directory / FILENAME,
+                                                                  self.letters, context_size)
+            else:
+                self.completion = LocalCompletion(backend_port, self.letters,
+                    int(metadata.get("text_config", metadata)["vocab_size"]), context_size)
 
         def _logits(self, rows):
             jobs = render_jobs(renderer, self.tok, rows, context_size)
-            logits = [torch.tensor(self.completion.letter_logprobs(ids, count), dtype=torch.float32)
-                      for ids, count in jobs]
+            logits = []
+            for row, (ids, count) in zip(rows, jobs):
+                if self.cache_allowed:
+                    prefix = startlux_native.prefix_tokens(renderer, self.tok, row, ids)
+                    values = self.completion.letter_logprobs(ids, count, prefix)
+                else:
+                    values = self.completion.letter_logprobs(ids, count)
+                logits.append(torch.tensor(values, dtype=torch.float32))
             return logits, sum(len(ids) for ids, count in jobs)
 
         def decide(self, state, questions):
@@ -241,7 +260,7 @@ def make_engine(directory, backend_port, context_size):
     return LocalDecision()
 
 
-def decision_response(engine, payload):
+def decision_response(engine, payload, assignment_key=None, generation=None):
     if not isinstance(payload, dict) or "state" not in payload or "questions" not in payload:
         return 400, {"error": "Provide a state and decision questions as a JSON object."}
     # This process serves one verified checkpoint. Never label its output as
@@ -250,7 +269,19 @@ def decision_response(engine, payload):
     if not isinstance(requested_model, str) or requested_model not in MODEL_ALIASES:
         return 400, {"error": "This endpoint serves only the verified local StartLux Decision v1 4B Q8_0 model."}
     try:
-        answers, usage = engine.decide(payload["state"], payload["questions"])
+        if getattr(engine, "native", False):
+            valid_key = (isinstance(payload["state"], str) and isinstance(assignment_key, str)
+                         and re.fullmatch(r"[a-f0-9]{64}", assignment_key))
+            engine.cache_allowed = engine.completion.begin(assignment_key if valid_key else None, generation)
+            try:
+                answers, usage = engine.decide(payload["state"], payload["questions"])
+                usage["prefix_tokens_reused"] = engine.completion.reused
+                usage["input_tokens_evaluated"] = usage["input_tokens"] - engine.completion.reused
+            finally:
+                engine.cache_allowed = False
+                engine.completion.reused = 0
+        else:
+            answers, usage = engine.decide(payload["state"], payload["questions"])
         return 200, {"answers": answers, "usage": usage, "model": MODEL_NAME}
     except SafeInputError as exc:
         return 422, {"error": str(exc)}
@@ -260,7 +291,7 @@ def decision_response(engine, payload):
         return 503, {"error": "Local StartLux inference failed. No grade was assigned."}
 
 
-def serve_wrapper(directory, port, backend_port, context_size):
+def serve_wrapper(directory, port, backend_port, context_size, native_library=None):
     # This process is launched with both output streams connected to DEVNULL.
     os.environ.clear()
     os.environ.update(offline_environment(_STARTUP_ENV))
@@ -269,7 +300,7 @@ def serve_wrapper(directory, port, backend_port, context_size):
     from grader.privacy import install_network_guard
     install_network_guard()
     verify_assets(directory)
-    engine = make_engine(directory, backend_port, context_size)
+    engine = make_engine(directory, backend_port, context_size, native_library)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -300,15 +331,28 @@ def serve_wrapper(directory, port, backend_port, context_size):
         def do_GET(self):
             if not self.allowed():
                 return
+            if (engine.native and self.path in {"/health", "/prefix-cache"}
+                    and engine.completion.process.poll() is not None):
+                return self.send_json(503, {"error": "The isolated local StartLux worker stopped. Restart the runtime."})
             if self.path == "/health":
-                self.send_json(200, {"status": "ok", "model": MODEL_NAME})
+                health = {"status": "ok", "model": MODEL_NAME}
+                if engine.native:
+                    health.update(prefix_cache=PREFIX_PROTOCOL, revision=REVISION)
+                self.send_json(200, health)
+            elif self.path == "/prefix-cache" and engine.native:
+                self.send_cache_status()
             else:
                 self.send_json(404, {"error": "Not found."})
+
+        def send_cache_status(self):
+            self.send_json(200, {"protocol": PREFIX_PROTOCOL, "model": MODEL_NAME, "revision": REVISION,
+                                 "generation": engine.completion.generation, "populated": engine.completion.populated})
 
         def do_POST(self):
             if not self.allowed():
                 return
-            if self.path != "/v1/systemone":
+            clearing = self.path == "/prefix-cache/clear" and engine.native
+            if self.path != "/v1/systemone" and not clearing:
                 return self.send_json(404, {"error": "Not found."})
             if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length") is None:
                 return self.send_json(411, {"error": "A bounded Content-Length is required."})
@@ -322,7 +366,17 @@ def serve_wrapper(directory, port, backend_port, context_size):
                 payload = json.loads(raw)
             except (ValueError, OSError):
                 return self.send_json(400, {"error": "The local request is incomplete or contains invalid JSON."})
-            status, payload = decision_response(engine, payload)
+            if clearing:
+                if payload != {}:
+                    return self.send_json(400, {"error": "Provide an empty JSON object to clear the prefix cache."})
+                try:
+                    engine.completion.clear()
+                except (OSError, RuntimeError):
+                    return self.send_json(503, {"error": "The isolated worker did not confirm the cache was cleared."})
+                return self.send_cache_status()
+            generation = self.headers.get("X-Margin-Prefix-Generation", "")
+            status, payload = decision_response(engine, payload, self.headers.get("X-Margin-Assignment-Key"),
+                                                int(generation) if re.fullmatch(r"[0-9]{1,20}", generation) else None)
             self.send_json(status, payload)
 
     class QuietServer(HTTPServer):
@@ -347,7 +401,7 @@ def backend_command(binary, model, port, context_size):
             "--cache-ram", "0", "--no-cache-idle-slots"]
 
 
-def wait_ready(process, port, timeout=180):
+def wait_ready(process, port, timeout=180, *, require_native=False):
     import httpx
     deadline = time.monotonic() + timeout
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=2.0) as client:
@@ -356,7 +410,10 @@ def wait_ready(process, port, timeout=180):
                 raise SafeRuntimeError("A local StartLux process stopped during startup. Check memory, ports, and local GPU access.")
             try:
                 with client.stream("GET", f"http://127.0.0.1:{port}/health") as response:
-                    if bounded_json_response(response, limit=65536).get("status") == "ok":
+                    health = bounded_json_response(response, limit=65536)
+                    if (health.get("status") == "ok" and (not require_native or
+                            (health.get("prefix_cache"), health.get("model"), health.get("revision"))
+                            == (PREFIX_PROTOCOL, MODEL_NAME, REVISION))):
                         return
             except (httpx.HTTPError, SafeRuntimeError):
                 pass
@@ -383,6 +440,16 @@ def check_port(port):
         check.bind(("127.0.0.1", port))
 
 
+def start_wrapper(directory, args, env, native_library=None):
+    command = [sys.executable, str(Path(__file__).resolve()), "--_serve-wrapper",
+               "--model-dir", str(directory), "--port", str(args.port),
+               "--backend-port", str(args.backend_port), "--ctx-size", str(args.ctx_size)]
+    if native_library:
+        command.extend(["--_native-library", str(native_library)])
+    return subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 _STARTUP_ENV = dict(os.environ)
 
 
@@ -396,6 +463,12 @@ def main():
                         help="Complete-input token budget (256 to 65536); larger values need more memory.")
     parser.add_argument("--check-only", action="store_true", help="Verify local files without starting either server.")
     parser.add_argument("--_serve-wrapper", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--_native-library", type=Path, help=argparse.SUPPRESS)
+    caching = parser.add_mutually_exclusive_group()
+    caching.add_argument("--prefix-cache", action="store_true",
+                         help="Require local llama.cpp development files and keep only verified instructor prefixes in RAM.")
+    caching.add_argument("--auto-prefix-cache", action="store_true",
+                         help="Try the instructor-prefix runtime, falling back to the ordinary local server at startup.")
     args = parser.parse_args()
     if (not 1024 <= args.port <= 65535 or not 1024 <= args.backend_port <= 65535
             or args.port == args.backend_port):
@@ -404,19 +477,42 @@ def main():
         parser.error("Choose a context size between 256 and 65536 tokens.")
     directory = args.model_dir.expanduser().resolve()
     children = []
+    native_build = None
     stage = "verifying local files"
     try:
         if args._serve_wrapper:
-            serve_wrapper(directory, args.port, args.backend_port, args.ctx_size)
+            serve_wrapper(directory, args.port, args.backend_port, args.ctx_size, args._native_library)
             return
         print("Verifying the pinned local StartLux weights, runtime, and tokenizer…", flush=True)
         verify_assets(directory)
         if args.check_only:
             print("Verified. No model or server was started.", flush=True)
             return
+        env = offline_environment()
+        if args.prefix_cache or args.auto_prefix_cache:
+            stage = "checking the local wrapper port"
+            check_port(args.port)
+            stage = "starting the local instructor-prefix runtime"
+            try:
+                native_build = tempfile.TemporaryDirectory(prefix="margin-startlux-build-")
+                library = startlux_native.build_library(Path(native_build.name))
+                wrapper = start_wrapper(directory, args, env, library)
+                children.append(wrapper)
+                wait_ready(wrapper, args.port, require_native=True)
+            except (RuntimeError, OSError) as exc:
+                for child in children:
+                    stop_process(child)
+                children.clear()
+                if args.prefix_cache:
+                    raise SafeRuntimeError("Could not initialize instructor-only caching. Confirm the C++17 compiler, CMake, and compatible llama.cpp development libraries are installed.") from exc
+                print("Instructor prefix caching is unavailable. Starting the ordinary local StartLux server.", flush=True)
+            else:
+                print(f"Local StartLux with an instructor-only RAM cache is ready at http://127.0.0.1:{args.port}/v1/systemone", flush=True)
+                while wrapper.poll() is None:
+                    time.sleep(.5)
+                raise SafeRuntimeError("The local instructor-prefix runtime stopped.")
         binary = (str(args.llama_server.expanduser()) if args.llama_server else
                   shutil.which("llama-server") or "/opt/homebrew/bin/llama-server")
-        env = offline_environment()
         stage = "checking the installed llama.cpp version"
         inspected = subprocess.run([binary, "--version"], env=env, capture_output=True,
                                    text=True, timeout=15, check=True)
@@ -433,10 +529,7 @@ def main():
         stage = "waiting for the local llama.cpp backend"
         wait_ready(backend, args.backend_port)
         stage = "starting the local decision wrapper"
-        wrapper = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--_serve-wrapper",
-                                    "--model-dir", str(directory), "--port", str(args.port),
-                                    "--backend-port", str(args.backend_port), "--ctx-size", str(args.ctx_size)],
-                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wrapper = start_wrapper(directory, args, env)
         children.append(wrapper)
         stage = "waiting for the local decision wrapper"
         wait_ready(wrapper, args.port)
@@ -460,7 +553,14 @@ def main():
     finally:
         for child in reversed(children):
             stop_process(child)
+        if native_build:
+            native_build.cleanup()
 
 
 if __name__ == "__main__":
+    # Direct CLI users may terminate the supervisor PID without its process
+    # group. Route TERM through the same child/temporary build cleanup as Ctrl-C.
+    def terminate(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
     main()
