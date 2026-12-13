@@ -65,6 +65,28 @@ const respond=(request,data,ok=true)=>request.resolve({ok,json:async()=>data});
     assert.equal(JSON.stringify(test.workspaceSnapshot()),before);
     assert.equal(requests.length,1);
   }
+  // Opening with Enter or Space leaves focus on the button, outside the panel.
+  for (const panel of ['model-settings', 'explanation-settings']) {
+    const {test,get,focused,requests}=setup();
+    get('model-settings').hidden=get('explanation-settings').hidden=true;
+    test.bindEvents();
+    const toggle=get(panel+'-toggle');
+    toggle.focus();
+    toggle.click();
+    const keydown=toggle.listeners.get('keydown');
+    keydown({key:'Tab'});
+    keydown({key:'Escape',defaultPrevented:true});
+    keydown({key:'Escape',isComposing:true});
+    assert.equal(get(panel).hidden,false);
+    keydown({key:'Escape'});
+    assert.equal(get(panel).hidden,true);
+    assert.equal(toggle.getAttribute('aria-expanded'),'false');
+    assert.equal(focused(),toggle);
+    assert.equal(requests.length,panel==='model-settings'?1:0);
+    for (const request of requests) respond(request,{services:[]});
+    await tick();
+    assert.ok(!test.state.runtimeTimer);
+  }
   // Aborting a mode change must preserve the current submission.
   {
     const {test,get,win,requests}=setup(); test.bindEvents();

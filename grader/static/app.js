@@ -2002,9 +2002,11 @@
       toggle.addEventListener("click", () => showSettings($(panel).hidden ? panel : null));
       $("close-" + panel).addEventListener("click", close);
       $("done-" + panel).addEventListener("click", close);
-      $(panel).addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) close();
-      });
+      const dismiss = (event) => {
+        if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && !$(panel).hidden) close();
+      };
+      toggle.addEventListener("keydown", dismiss);
+      $(panel).addEventListener("keydown", dismiss);
     }
     $("explanation-timing").addEventListener("change", updateReviewTiming);
     $("refresh-runtimes").addEventListener("click", startRuntimePolling);
