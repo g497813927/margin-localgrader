@@ -228,7 +228,11 @@ def test_windows_stop_owned_uses_only_owned_tree(monkeypatch):
     assert waits == [5]
 
 
-@pytest.mark.parametrize("version,accepted", [("0.40.3", True), ("0.40.5", True), ("0.40.19", True), ("0.40.4", False), ("0.41.0", False), ("0.40.19-rc1", False), ("0.40.19+local", False)])
+@pytest.mark.parametrize("version,accepted", [
+    ("0.40.3", True), ("0.40.5", True), ("0.40.19", True), ("0.40.22", True),
+    ("0.40.4", False), ("0.41.0", False), ("0.40.19-rc1", False), ("0.40.19+local", False),
+    ("0.40.22-rc1", False), ("0.40.22+local", False),
+])
 def test_version_guard_is_explicit_reviewed_allowlist(tmp_path, monkeypatch, version, accepted):
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=f"ollama version is {version}", stderr=""))
     if accepted:
