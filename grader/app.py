@@ -5,6 +5,7 @@ import asyncio
 from pathlib import Path
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
@@ -37,6 +38,8 @@ from . import autograde
 from . import code_projects
 from . import explanations
 from . import assignment_reference
+from . import assignment_cache
+from . import startlux_cache
 from . import vision
 from .visual_inputs import VisualInputError, prepare_visual
 from .visual_detection import detect_visuals as find_visuals
@@ -53,6 +56,7 @@ async def lifespan(_app):
     try:
         yield
     finally:
+        assignment_cache.clear()
         await run_in_threadpool(runtime_manager.shutdown)
 
 
@@ -111,7 +115,11 @@ async def local_boundary(request: Request, call_next):
         return JSONResponse({"detail": "Invalid request size."}, status_code=400)
     if length > MAX_UPLOAD + 1024 * 1024:
         return JSONResponse({"detail": "The upload is too large (15 MiB maximum)."}, status_code=413)
-    response = await call_next(request)
+    if request.url.path in {"/api/grade", "/api/compare", "/api/explain"}:
+        with assignment_cache.request_scope():
+            response = await call_next(request)
+    else:
+        response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -139,6 +147,31 @@ def index():
 @app.get("/api/health")
 def health():
     return {"ok": True, "mode": "local-only", "document_storage": "none", "harness": HARNESS_VERSION}
+
+
+@app.get("/api/assignment-cache")
+def assignment_cache_status():
+    prepared = assignment_cache.populated()
+    try:
+        native = startlux_cache.status()
+    except startlux_cache.CacheUnavailable:
+        return {"populated": prepared, "prepared_populated": prepared, "startlux_populated": None}
+    if native is None:
+        return {"populated": prepared}
+    return {"populated": prepared or native.populated, "prepared_populated": prepared,
+            "startlux_populated": native.populated}
+
+
+@app.post("/api/assignment-cache/clear")
+def clear_assignment_cache():
+    assignment_cache.clear()
+    try:
+        native = startlux_cache.status(clear=True)
+    except startlux_cache.CacheUnavailable:
+        raise HTTPException(503, "Prepared assignment context cleared. StartLux did not confirm clearing its prefix. Retry when the local runtime is ready.") from None
+    if native is not None:
+        return {"populated": False, "prepared_populated": False, "startlux_populated": False}
+    return {"populated": False}
 
 
 @app.get("/api/autograde/runtimes")
@@ -361,7 +394,8 @@ def compare(request: CompareRequest):
         # At most four runtimes assess concurrently, including larger workspaces.
         # Each worker assesses criteria serially; results are never averaged.
         with ThreadPoolExecutor(max_workers=min(len(request.models), 4)) as pool:
-            futures = [pool.submit(run_one, index, settings) for index, settings in enumerate(request.models)]
+            futures = [pool.submit(copy_context().run, run_one, index, settings)
+                       for index, settings in enumerate(request.models)]
             results = [future.result() for future in futures]
         comparisons = []
         for criterion in request.rubric.criteria:

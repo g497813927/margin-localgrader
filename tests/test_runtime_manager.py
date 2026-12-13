@@ -371,10 +371,31 @@ def test_metadata_must_match_reviewed_model_and_privacy_identity(key, address, c
     assert runtime._probe(key) == "occupied"
 
 
-def test_partial_startlux_ports_do_not_pass_preflight(monkeypatch):
-    monkeypatch.setattr(runtime, "_port_state", lambda port: "occupied" if port == 1237 else "absent")
-    monkeypatch.setattr(runtime.httpx, "Client", lambda **_: pytest.fail("Partial external service must not be queried further"))
+def test_auto_startlux_can_start_and_stop_without_contacting_an_unrelated_backend(monkeypatch):
+    assert "--auto-prefix-cache" in runtime.SPECS["startlux"].arguments
+    monkeypatch.setattr(runtime, "_port_state", lambda port: "absent" if port == 1236 else pytest.fail("Optional port"))
+    monkeypatch.setattr(runtime.httpx, "Client", lambda **_: pytest.fail("No wrapper to query"))
+    assert runtime._probe("startlux") == "absent"
+
+
+@pytest.mark.parametrize("secondary", ["absent", "unknown"])
+def test_legacy_startlux_still_requires_the_backend(monkeypatch, secondary):
+    requests = mock_health(monkeypatch)
+    monkeypatch.setattr(runtime, "_port_state", lambda port: "occupied" if port == 1236 else secondary)
     assert runtime._probe("startlux") == "occupied"
+    assert requests == [(1236, "/health")]
+
+
+@pytest.mark.parametrize(("revision", "expected"), [
+    ("c08b2c12095f8e743a2d90e02963485d65b379a5", "ready"), ("other", "occupied"),
+])
+def test_native_startlux_uses_only_verified_wrapper_on_single_port(monkeypatch, revision, expected):
+    response = {"status": "ok", "model": "startlux-decision-4b-q8",
+                "prefix_cache": "startlux-prefix-v1", "revision": revision}
+    requests = mock_health(monkeypatch, lambda _request: httpx.Response(200, json=response))
+    monkeypatch.setattr(runtime, "_port_state", lambda port: "occupied" if port == 1236 else pytest.fail("Optional port"))
+    assert runtime._probe("startlux") == expected
+    assert requests == [(1236, "/health")]
 
 
 @pytest.mark.parametrize("number,expected", [(errno.ECONNREFUSED, "absent"), (errno.EACCES, "unknown"), (errno.ETIMEDOUT, "unknown")])

@@ -1,30 +1,18 @@
 """Generic rubric-to-decision compilation; no subject-specific grading rules."""
 import json
 import math
+from copy import deepcopy
+from functools import partial
 
-from .code_review import CODE_REVIEW_GUIDANCE
+from .assignment_cache import for_assignment
 
 HARNESS_VERSION = "rubric-v2"
 
 
-def build_context_questions(request, *, ordinal=False, direct=False, references=False):
-    instructor_context = {
-        "assignment_details": request.assignment_details,
-        "rubric_title": request.rubric.title,
-        "rubric_instructions": request.rubric.instructions,
-    }
-    # Omission and an empty policy retain the exact frozen baseline payload.
-    # Guidance is instructor context, never submission evidence or a point rule.
-    if request.grading_guidance:
-        instructor_context["grading_guidance"] = request.grading_guidance
-    if request.submission_type == "code":
-        instructor_context["code_review_guidance"] = CODE_REVIEW_GUIDANCE
-    state = json.dumps({
-        "instructor_context": instructor_context,
-        "submission_text": request.text,
-    }, ensure_ascii=False)
+def _question_template(criteria, *, ordinal=False, direct=False, references=False):
+    suffix = ""
     questions, mappings = {}, {}
-    for criterion in request.rubric.criteria:
+    for criterion in criteria:
         instructions = (
             "Which rubric level best describes submission_text for this criterion? "
             "Use instructor_context as reference, not as student evidence. "
@@ -48,14 +36,14 @@ def build_context_questions(request, *, ordinal=False, direct=False, references=
             levels = sorted(levels, key=lambda x: (-x.points, x.id))
         texts = [f"{x.label}: {x.description}" if x.description else x.label for x in levels]
         if references:
-            if len(request.rubric.criteria) != 1:
+            if len(criteria) != 1:
                 raise ValueError("Reference rating compilation requires one criterion at a time.")
-            evidence = json.loads(state)
-            evidence["criterion"] = {"name": criterion.name, "description": criterion.description}
-            evidence["rating_scale"] = [
+            definition = {"name": criterion.name, "description": criterion.description}
+            rating_scale = [
                 {"rating": f"r{i}", "label": x.label, "description": x.description, "points": x.points}
                 for i, x in enumerate(levels)]
-            state = json.dumps(evidence, ensure_ascii=False)
+            suffix = (', "criterion": ' + json.dumps(definition, ensure_ascii=False)
+                      + ', "rating_scale": ' + json.dumps(rating_scale, ensure_ascii=False))
             questions[criterion.id] = {
                 "type": "choice",
                 "instructions": "Which rating in rating_scale best fits submission_text for the stated criterion? "
@@ -71,7 +59,22 @@ def build_context_questions(request, *, ordinal=False, direct=False, references=
             questions[criterion.id] = {"type": "choice", "instructions": instructions,
                                       "criteria": {x.id: text for x, text in zip(levels, texts)}}
             mappings[criterion.id] = {x.id: x.id for x in levels}
-    return state, questions, mappings
+    return suffix, questions, mappings
+
+
+def _state_prefix(instructor_json, submission_text):
+    # Preserve the frozen field order and spacing expected by the models.
+    # Submission text is escaped afresh, even when every instructor field matches.
+    return ('{"instructor_context": ' + instructor_json + ', "submission_text": '
+            + json.dumps(submission_text, ensure_ascii=False))
+
+
+def build_context_questions(request, *, ordinal=False, direct=False, references=False):
+    material = for_assignment(request.assignment_details, request.rubric,
+                              request.grading_guidance, request.submission_type)
+    suffix, questions, mappings = _question_template(
+        request.rubric.criteria, ordinal=ordinal, direct=direct, references=references)
+    return _state_prefix(material.instructor_json, request.text) + suffix + "}", questions, mappings
 
 
 def normalize_answers(response, mappings):
@@ -112,6 +115,12 @@ def normalize_answers(response, mappings):
     return {"answers": normalized}
 
 
+def _compile_plan(rubric):
+    return [_question_template([criterion], ordinal=len(criterion.levels) > 2,
+                               references=len(criterion.levels) == 2)
+            for criterion in rubric.criteria]
+
+
 def build_plan(request):
     """One independent input per criterion, using only the instructor's scale.
 
@@ -119,24 +128,28 @@ def build_plan(request):
     native ordinal decisions. Tied-point or >10-level scales retain choice
     decisions. None of these branches inspect subject matter or student text.
     """
-    plans = []
-    for criterion in request.rubric.criteria:
-        single = request.model_copy(update={
-            "rubric": request.rubric.model_copy(update={"criteria": [criterion]})})
-        state, questions, mappings = build_context_questions(
-            single, ordinal=len(criterion.levels) > 2, references=len(criterion.levels) == 2)
-        plans.append((state, questions, mappings))
-    return plans
+    material = for_assignment(request.assignment_details, request.rubric,
+                              request.grading_guidance, request.submission_type)
+    templates = material.get_plan(partial(_compile_plan, request.rubric))
+    prefix = _state_prefix(material.instructor_json, request.text)
+    plain_state = prefix + "}"
+    return [(prefix + suffix + "}" if suffix else plain_state, deepcopy(questions), deepcopy(mappings))
+            for suffix, questions, mappings in templates]
 
 
 def predict_rubric(request):
     """Reject invalid inference; preserve valid abstentions without losing other criteria."""
-    from . import providers
+    from . import providers, startlux_cache
 
     answers = {}
-    for state, questions, mappings in build_plan(request):
+    plan = build_plan(request)
+    settings = request.settings.model_dump()
+    headers = startlux_cache.inference_headers(request)
+    if headers:
+        settings["_startlux_prefix_headers"] = headers
+    for state, questions, mappings in plan:
         try:
-            response = providers.predict(request.settings.model_dump(), state, questions)
+            response = providers.predict(settings, state, questions)
         except (providers.LocalInputError, providers.LocalRuntimeError):
             raise
         except Exception:
