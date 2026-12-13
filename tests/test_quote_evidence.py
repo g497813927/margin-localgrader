@@ -33,6 +33,18 @@ def test_unicode_punctuation_tabs_and_crlf_remain_exact_source_excerpts(schema):
     assert schema == original_schema
 
 
+@pytest.mark.parametrize("separator,parts", [
+    ("", ["先记下温度。", "阳光下更热吗？", "是的！", "“树荫里凉快。”"]),
+    ("", ["「気温を測った。」", "結果は？", "涼しかった！", "半角の句点｡", "末尾"]),
+    ("", ["한낮의 온도는 25.5도였다。", "차이가 있었나요？！", "後で再測定。"]),
+    (" ", ["A decimal is 2.5.", "“A second sentence.”", "Last line"]),
+])
+def test_mixed_sentence_boundaries_preserve_exact_quotes(schema, separator, parts):
+    text = separator.join(parts)
+    result = constrain_evidence(schema, text)
+    assert result["properties"]["evidence"]["items"]["enum"] == parts
+
+
 def test_choices_deduplicate_exact_excerpts_without_merging_distinct_spellings(schema):
     result = constrain_evidence(schema, 'Same evidence.\nSame evidence.\r\nCafé. Cafe\u0301. same evidence.')
     assert result["properties"]["evidence"]["items"]["enum"] == [

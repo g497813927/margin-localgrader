@@ -214,6 +214,24 @@ def test_ollama_rejects_evidence_outside_the_offered_choices(monkeypatch, text, 
     assert comparison == original
 
 
+def test_unspaced_source_sentences_are_citable_even_in_a_long_paragraph(monkeypatch):
+    data = comparison_payload()
+    first, quote = "樹木が日差しを遮る。", "「木陰のほうが涼しかった。」"
+    data["text"] = first * 100 + quote
+    assert len(data["text"]) > 800
+    body, comparison = issue_request(monkeypatch, data=data)
+    before = deepcopy(comparison)
+    seen, _ = mock_ollama(monkeypatch, content={
+        "best_fit_level_id": "some", "explanation": "The response compares temperatures.", "evidence": [quote],
+    })
+    result = client.post("/api/explain", json=body).json()
+    assert result["status"] == "ok" and result["evidence"] == [quote]
+    chat = seen[-1][1]
+    assert chat["format"]["properties"]["evidence"]["items"]["enum"] == [first, quote]
+    assert json.loads(chat["messages"][1]["content"])["submission_text"] == data["text"]
+    assert comparison == before
+
+
 def test_ollama_evidence_choices_preserve_source_and_full_submission(monkeypatch):
     data = comparison_payload()
     first = 'Workers’ “choice”\twas limited.'
